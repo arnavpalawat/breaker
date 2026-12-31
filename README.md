@@ -113,7 +113,7 @@ phase closes its tracking issue and milestone.
 | `breaker doctor` | Check the setup, including which GitHub access mode is in use, and print fixes. |
 | `breaker uninstall [--dry-run]` | Remove everything breaker added. Keeps your phases and config. |
 | `breaker plan publish PNN` | Lint a phase, create its task issues in order, commit and push the plan. |
-| `breaker lint` | Check every phase and task file against `.breaker/STRUCTURE.md`. |
+| `breaker lint [--commit <file\|->]` | Check every phase and task file against `.breaker/STRUCTURE.md`, or one commit message. |
 | `breaker sync` | Refresh the local snapshot from GitHub and post queued comments. |
 | `breaker join [--git-hooks]` | Prime a clone's local state; `--git-hooks` adds commit and push checks (recommended for Codex). |
 | `breaker help [<command>]` | Help for breaker or one command. |
@@ -147,6 +147,30 @@ CLAUDE.md                  # imports AGENTS.md
 ```
 
 Local runtime data (caches, session records) lives in `.git/breaker/`, which is never committed.
+
+### Commit messages
+
+Every task lands as one commit, so the history reads as a changelog. Nobody types these
+messages: `breaker ready` builds each one from the task file.
+
+```text
+Add refresh token rotation (P02-T03, #43)      <- task title + (task id, issue)
+
+Rotates refresh tokens on every use and        <- first paragraph of ## Outcome,
+rejects a reused token by revoking the family.    wrapped at 72 columns
+
+Breaker-Task: P02-T03                          <- trailer
+```
+
+The rules are imperative mood ("Add", not "Added" or "Adds"), a subject of at most 72
+characters, no final period, a required body, and exactly one `Breaker-Task` trailer. They
+are checked three times:
+1. `breaker lint` checks titles while planning.
+2. `breaker ready` refuses to write a message that breaks a rule.
+3. `breaker merge` blocks a task whose commit breaks one.
+
+You can check any message yourself with `breaker lint --commit <file>`, or `-` for stdin. The
+full rules are in `.breaker/STRUCTURE.md`, section 15.
 
 ### Task files
 

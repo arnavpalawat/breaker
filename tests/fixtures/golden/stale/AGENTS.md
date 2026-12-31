@@ -20,7 +20,7 @@ Agents and people coordinate through breaker (GitHub Issues plus `.breaker/`). R
 4. `.breaker/bin/breaker ready` squashes to one commit, pushes your task branch and marks the issue ready. Then stop.
 
 **Rules**
-- Commit message: `<Imperative summary> (PNN-TNN, #issue)`, with the trailer line `Breaker-Task: PNN-TNN`.
+- Commit message: `breaker ready` writes it as `<task title> (PNN-TNN, #issue)`, the first paragraph of `## Outcome` (what changed, how you verified it), and `Breaker-Task: PNN-TNN`. Titles are imperative ("Add …", not "Added"), at most 54 characters, no final period. Rules: `.breaker/STRUCTURE.md` section 15.
 - Never push, merge or force-push yourself. The only push is `breaker ready` pushing your own `task/*` branch.
 - Never touch the base branch, `phase/*` branches, other agents' worktrees or files outside your `areas`.
 - Don't edit a claimed task's spec; put corrections in an issue comment.

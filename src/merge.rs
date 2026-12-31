@@ -41,6 +41,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use crate::commit;
 use crate::error::{Error, Result};
 use crate::git::Git;
 use crate::model::{
@@ -270,7 +271,7 @@ pub fn merge_phase(ctx: &Ctx, phase: PhaseId, dry_run: bool) -> Result<MergeRepo
         .ok(&["merge-base", "--is-ancestor", &phase_sha, &base_sha])
     {
         let wt = scratch.worktree(&base_sha)?;
-        let msg = format!("Merge branch '{branch}'");
+        let msg = commit::phase_merge_message(&branch);
         let o = wt.run_opts(
             &[
                 "merge",
@@ -394,6 +395,23 @@ fn try_land(
         || wt.ok(&["merge-base", "--is-ancestor", task_sha, &plan.orig])
     {
         return Ok(one_commit());
+    }
+    // The commit's message is the changelog entry: it must follow the commit rules and name
+    // this task (`breaker ready` writes such a message; a hand-made commit may not).
+    let msg = wt.run(&["log", "-1", "--format=%B", task_sha])?;
+    let mut problems = commit::lint(&msg);
+    let trailer = format!("{}: {id}", commit::TRAILER);
+    if !msg.lines().any(|l| l.trim_end() == trailer) {
+        problems.push(commit::Problem {
+            rule: "task-trailer",
+            message: format!("the commit has no `{trailer}` trailer"),
+        });
+    }
+    if !problems.is_empty() {
+        return Ok(blocked(format!(
+            "{tb}'s commit message breaks the commit rules ({}); run `breaker ready` again to rewrite it",
+            problems.iter().map(|p| p.rule).collect::<Vec<_>>().join(", ")
+        )));
     }
     // A commit that changes nothing has nothing to land; a person should look at it.
     let tree = |rev: &str| wt.run(&["rev-parse", &format!("{rev}^{{tree}}")]);
@@ -891,7 +909,7 @@ mod tests {
                         "commit",
                         "-q",
                         "-m",
-                        &format!("Task {id} part {i}\n\nBreaker-Task: {id}"),
+                        &format!("Add part {i} ({id}, #1)\n\nDid part {i}.\n\nBreaker-Task: {id}"),
                     ],
                 );
             }
@@ -969,7 +987,7 @@ mod tests {
 
         assert_eq!(
             w.subjects(&format!("{before}..{PHASE}")),
-            vec!["Task P01-T02 part 0", "Task P01-T01 part 0"]
+            vec!["Add part 0 (P01-T02, #1)", "Add part 0 (P01-T01, #1)"]
         );
         // Linear: no merge commits on the phase branch.
         let merges = w
@@ -1008,7 +1026,7 @@ mod tests {
         assert!(r.blocked[0].1.contains("shared.txt"), "{}", r.blocked[0].1);
         assert_eq!(
             w.subjects(&format!("{before}..{PHASE}")),
-            vec!["Task P01-T01 part 0", "Task P01-T03 part 0"]
+            vec!["Add part 0 (P01-T01, #1)", "Add part 0 (P01-T03, #1)"]
         );
         assert_eq!(w.status(i2), Some(TaskStatus::Blocked));
         assert_eq!(w.issue(i2).state, IssueState::Open);
@@ -1040,7 +1058,7 @@ mod tests {
         assert!(r.blocked[0].1.contains("tests failed (exit 1)"));
         assert_eq!(
             w.subjects(&format!("{before}..{PHASE}")),
-            vec!["Task P01-T02 part 0"]
+            vec!["Add part 0 (P01-T02, #1)"]
         );
         // The bad commit's file never reached the phase branch.
         assert!(!w
@@ -1102,7 +1120,7 @@ mod tests {
                 "-q",
                 "--allow-empty",
                 "-m",
-                &format!("Task {id} part 0\n\nBreaker-Task: {id}"),
+                &format!("Add part 0 ({id}, #1)\n\nDid part 0.\n\nBreaker-Task: {id}"),
             ],
         );
         run(a, &["push", "-q", "-f", "origin", &tb]);
@@ -1126,12 +1144,66 @@ mod tests {
         assert!(r.blocked.is_empty(), "{:?}", r.blocked);
         assert_eq!(
             w.subjects(&format!("{before}..{PHASE}")),
-            vec!["Task P01-T01 part 0", "Task P01-T03 part 0"]
+            vec!["Add part 0 (P01-T01, #1)", "Add part 0 (P01-T03, #1)"]
         );
         for i in [i1, i2, i3] {
             assert_eq!(w.status(i), Some(TaskStatus::Merged));
             assert_eq!(w.issue(i).state, IssueState::Closed);
         }
+        w.assert_scratch_gone();
+    }
+
+    #[test]
+    fn task_commit_breaking_the_message_rules_is_blocked_and_the_rest_land() {
+        let w = World::new();
+        let before = w.origin_sha(PHASE);
+        let i1 = w.task_issue(t(1), TaskStatus::Ready);
+        let i2 = w.task_issue(t(2), TaskStatus::Ready);
+        let i3 = w.task_issue(t(3), TaskStatus::Ready);
+        // Hand-made commits: one in the wrong mood with no task suffix, one naming another task.
+        let a = &w.agent.cwd;
+        for (id, msg) in [
+            (t(1), "fixed stuff\n\nBreaker-Task: P01-T01".to_string()),
+            (
+                t(2),
+                "Add two (P01-T03, #1)\n\nDid it.\n\nBreaker-Task: P01-T03".to_string(),
+            ),
+        ] {
+            let tb = task_branch(id);
+            run(a, &["fetch", "-q", "origin"]);
+            run(
+                a,
+                &["checkout", "-q", "-B", &tb, &format!("origin/{PHASE}")],
+            );
+            std::fs::write(a.join(format!("{id}.txt")), "x\n").unwrap();
+            run(a, &["add", "."]);
+            run(a, &["commit", "-q", "-m", &msg]);
+            run(a, &["push", "-q", "-f", "origin", &tb]);
+        }
+        one_commit_task(&w, t(3), &[("three.txt", "3\n")]);
+
+        let r = merge_ready(&w.ctx(None), false).unwrap();
+        assert_eq!(r.landed, vec![t(3)]);
+        let blocked: Vec<_> = r
+            .blocked
+            .iter()
+            .map(|(id, why)| (*id, why.clone()))
+            .collect();
+        assert_eq!(blocked.len(), 2, "{blocked:?}");
+        assert!(
+            blocked[0].1.contains("subject-imperative"),
+            "{}",
+            blocked[0].1
+        );
+        assert!(blocked[0].1.contains("task-suffix"), "{}", blocked[0].1);
+        assert!(blocked[1].1.contains("task-trailer"), "{}", blocked[1].1);
+        assert_eq!(
+            w.subjects(&format!("{before}..{PHASE}")),
+            vec!["Add part 0 (P01-T03, #1)"]
+        );
+        assert_eq!(w.status(i1), Some(TaskStatus::Blocked));
+        assert_eq!(w.status(i2), Some(TaskStatus::Blocked));
+        assert_eq!(w.status(i3), Some(TaskStatus::Merged));
         w.assert_scratch_gone();
     }
 
@@ -1156,7 +1228,7 @@ mod tests {
         );
         assert_eq!(
             w.subjects(&format!("{before}..{PHASE}")),
-            vec!["Task P01-T03 part 0"]
+            vec!["Add part 0 (P01-T03, #1)"]
         );
         assert_eq!(w.status(i1), Some(TaskStatus::Blocked));
         assert_eq!(w.issue(i1).state, IssueState::Open);
@@ -1344,7 +1416,7 @@ mod tests {
         assert_eq!(r.landed, vec![t(1), t(2)]);
         assert_eq!(
             w.subjects(&format!("{tip}..{PHASE}")),
-            vec!["Task P01-T01 part 0", "Task P01-T02 part 0"]
+            vec!["Add part 0 (P01-T01, #1)", "Add part 0 (P01-T02, #1)"]
         );
     }
 
@@ -1366,7 +1438,7 @@ mod tests {
         let tip = w.origin_sha(PHASE);
         assert_eq!(
             w.subjects(&format!("{PHASE}~1..{PHASE}")),
-            vec!["Task P01-T01 part 0"]
+            vec!["Add part 0 (P01-T01, #1)"]
         );
         assert_eq!(w.status(i1), Some(TaskStatus::Ready));
 

@@ -375,7 +375,7 @@ fn ready_requires_an_outcome() {
     let p = plan_phase(
         &lead,
         "Outcome",
-        &[TaskSpec::new("Thing", &["src/thing.rs"])],
+        &[TaskSpec::new("Add thing", &["src/thing.rs"])],
     );
     let cl = workflow::next(&ctx(&lead_dir, "a/x", forge.clone(), &c)).unwrap();
     write(&cl.worktree.join("src/thing.rs"), "x\n");

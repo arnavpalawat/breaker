@@ -4,6 +4,7 @@
 pub mod claims;
 pub mod cli;
 pub mod clock;
+pub mod commit;
 pub mod config;
 pub mod error;
 pub mod forge;
