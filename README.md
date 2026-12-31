@@ -1,7 +1,231 @@
 # breaker
 
-Multiplayer orchestration for coding agents. Run `breaker` in any repo to wire it into a shared
-system where agents (yours and your collaborators') branch, coordinate and merge through git and
-GitHub, with nothing to install beyond the clone.
+Multiplayer for coding agents. Run `breaker` in a git repo and every agent working in it, yours
+or a collaborator's, Claude Code or Codex, plans, claims, builds and hands off work through
+GitHub Issues and a fixed file and branch structure. A collaborator needs only the clone:
+no SDKs, no packages, no `gh`, and nobody else's config.
 
-Status: planning. See docs/ once the plan lands.
+> **Status: design stage.** Nothing below is implemented yet; this README describes the
+> interface being built. The working design notes are in [docs/PLAN.md](docs/PLAN.md) (draft v1;
+> where it differs from this README, this README is current).
+
+```
+main
+ └── phase/P02-auth                 ← one branch per phase (major feature)
+      ├── Add token model (P02-T01, #41)        ← one commit per task (micro feature)
+      ├── Add login endpoint (P02-T02, #42)
+      └── Add refresh rotation (P02-T03, #43)
+```
+
+---
+
+## Quick start
+
+```sh
+# Once per machine (only for the person setting a repo up):
+curl -fsSL https://raw.githubusercontent.com/arnavpalawat/breaker/main/install.sh | sh
+
+# In any git repo:
+cd my-project
+breaker            # scaffolds breaker into this repo; review, then commit it
+```
+
+After the scaffold is committed and pushed, collaborators just clone the repo and open their
+agent. Claude Code picks up the hooks after you trust the folder, and Codex reads `AGENTS.md`.
+Neither needs breaker installed.
+
+---
+
+## How it works
+
+### Phases, tasks and commits
+
+| Unit | In git | On GitHub | In the repo |
+|---|---|---|---|
+| Phase (major feature) | branch `phase/PNN-slug` | milestone + tracking issue | `.breaker/phases/PNN-slug/PHASE.md` |
+| Task (micro feature) | exactly one commit on the phase branch | one issue | `.breaker/phases/PNN-slug/TNN-slug.md` |
+
+Each fact has one home, so nothing can disagree:
+- the **files** hold the plan: what to build and how you'll know it's done;
+- the **issue** holds the live state: who is on it, questions, handoffs;
+- the **commit** holds the result.
+
+### Claiming: the earliest comment wins
+
+An agent claims a task by commenting `/claim <agent>` on its issue. **The earliest valid
+`/claim` comment owns the task**, and every later one loses. All agents read the same ordered
+comment list, so they always agree on the winner. Every timestamp comes from GitHub, so clocks
+that differ between machines can't matter.
+
+- After posting, an agent re-reads the comments and starts only if its claim is still first.
+  It checks again before its work is merged.
+- Only comments from repo collaborators count, so strangers on a public repo can't claim
+  or steer work.
+- `/release` gives a task back. A claim with no activity from its holder for 4 hours expires.
+- `breaker next` picks the **lowest-numbered** open task whose dependencies are done. The
+  planner creates issues in the order the work should happen.
+
+Status is kept only in the issue's labels: `breaker:open`, `breaker:claimed`, `breaker:ready`,
+`breaker:blocked` and `breaker:merged`.
+
+### Working
+
+1. `breaker next` claims a task and creates the agent's own worktree under
+   `.claude/worktrees/`, on a branch `task/P02-T03`. No two agents ever share a checkout.
+2. The agent works only in that worktree and only within the task's `areas`.
+3. When it's done, the agent fills in `## Outcome` in the task file and runs `breaker ready`.
+   That squashes its work into **one commit**, pushes only its own `task/…` branch, and
+   labels the issue `breaker:ready`.
+4. The agent stops there. **Agents never merge, and never push phase branches or `main`.**
+
+### Merging (always on your command)
+
+```sh
+breaker merge             # land every ready task onto its phase branch, in issue order,
+                          # one commit each, with the tests run between each, then push
+breaker merge P02         # merge phase P02 into main (a merge commit), run the tests, push
+breaker merge --dry-run   # show exactly what would land, in what order
+```
+
+A task that conflicts or fails the tests is skipped and labelled `breaker:blocked`, with the
+reason commented on its issue. The rest still land. Landed issues are closed, and merging a
+phase closes its tracking issue and milestone.
+
+---
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `breaker` | Scaffold or upgrade breaker in the current repo. Safe to re-run. |
+| `breaker phase new "<title>"` | Create a phase: its branch, milestone, tracking issue and `PHASE.md`. |
+| `breaker task new "<title>" --phase PNN` | Add a task: its file and issue. |
+| `breaker next` / `breaker claim PNN-TNN` | Claim the lowest free task (or a specific one) and make its worktree. |
+| `breaker ready` | Squash to one commit, push the task branch, and mark the task ready. |
+| `breaker ask "<text>"` / `breaker post "<text>"` | Comment on the current task's issue. |
+| `breaker handoff [--to <agent>] -m "<notes>"` | Release the task with notes for whoever picks it up. |
+| `breaker release` | Give the current task back. |
+| `breaker status` | Phases, tasks, owners and what is ready to merge. |
+| `breaker merge [PNN] [--dry-run]` | Land ready tasks, or merge a phase into `main`. |
+| `breaker doctor` | Check the setup, including which GitHub access mode is in use, and print fixes. |
+| `breaker uninstall` | Remove everything breaker added. |
+
+Every command is non-interactive. Nothing ever waits on a prompt, so agents, scripts and CI
+can run all of them.
+
+---
+
+## Repository layout after `breaker`
+
+```
+.breaker/
+  bin/breaker              # vendored copy of the tool; joiners run this one
+  config                   # base branch, test command
+  STRUCTURE.md             # rules agents follow when planning phases and tasks
+  phases/
+    P01-scaffold/
+      PHASE.md
+      T01-cli-skeleton.md
+    P02-auth/
+      PHASE.md
+      T01-token-model.md
+      T02-login-endpoint.md
+AGENTS.md                  # the rules for every agent (between breaker markers)
+CLAUDE.md                  # imports AGENTS.md
+.claude/settings.json      # Claude Code hooks: briefing, claim guard, updates
+```
+
+Local runtime data (caches, session records) lives in `.git/breaker/`, which is never committed.
+
+### Task files
+
+Names are `PNN-slug/` for phases and `TNN-slug.md` for tasks. Numbers set the order and are
+never reused, and a task's id is `P02-T03`.
+
+```markdown
+---
+task: P02-T03
+issue: 43
+depends_on: [P02-T01]
+areas: [src/auth/refresh.ts, src/auth/tokens/]
+size: S        # S ≤ ~150 changed lines, M ≤ ~400; anything bigger gets split
+---
+## Goal          one or two sentences
+## Context       everything a newcomer needs: files to read, contracts to keep
+## Acceptance    checkable bullets; each names a test, a command, or observable behaviour
+## Plan          numbered steps (optional)
+## Outcome       filled in by the worker in the task's own commit
+```
+
+The planning rules in `.breaker/STRUCTURE.md`, in short:
+1. **One task = one commit = one concern.** If the goal needs "and", split it.
+2. **Acceptance criteria must be checkable.**
+3. **Context must stand alone:** no "as discussed".
+4. **Dependencies only point backwards,** to lower-numbered tasks or earlier phases.
+5. **Tasks in a phase don't share areas** unless one depends on the other. That is what lets
+   agents work in parallel.
+6. **A phase is planned in one commit,** `Plan phase PNN: <title>`, with its issues created in
+   dependency order.
+7. **A claimed task's spec is frozen.** Corrections go in an issue comment and a dated line under
+   the phase's `## Decisions`.
+
+---
+
+## Agents
+
+- **Claude Code:** committed hooks brief each session (about 150 tokens), block edits to files
+  another agent's task covers, and show new activity on your task between tool calls.
+- **Codex and others:** read the same rules from `AGENTS.md` and use the same commands.
+  `breaker` also turns on git hooks that refuse commits to other agents' areas and pushes
+  outside the workflow.
+- **One account, many agents:** every comment breaker posts names its agent
+  (`arnav/agent-3`), because all of one person's agents share a GitHub account.
+
+## Requirements: headless, no `gh` needed
+
+Breaker talks to GitHub's REST API with `curl` and parses the replies with a small `awk`
+JSON reader. `git`, `sh`, `curl` and `awk` come with macOS, practically every Linux install
+and Git for Windows, so there is nothing to install.
+
+It finds GitHub access in this order and uses the first that works:
+
+| # | Source | Who has it |
+|---|---|---|
+| 1 | `BREAKER_TOKEN`, `GITHUB_TOKEN` or `GH_TOKEN` in the environment | CI, and anyone who sets one |
+| 2 | **git's own stored login** (`git credential fill` for github.com) | anyone who pushes over HTTPS: the same login `git push` uses |
+| 3 | `gh`'s login, if `gh` happens to be installed | `gh` users |
+| 4 | none: **read-only** | SSH-only pushers with no token |
+
+- **No prompts:** breaker asks the credential helper with prompts disabled
+  (`GIT_TERMINAL_PROMPT=0`, `GCM_INTERACTIVE=never`), so a missing login fails fast instead
+  of opening a dialog.
+- **Read-only mode:** an agent can still see phases, tasks, claims and messages (public
+  repos), work on a task a person assigns it, and run `breaker ready`. It can't claim or post
+  until a token is set. `breaker doctor` names the fix: set `GITHUB_TOKEN`, or store an HTTPS
+  login for github.com.
+- **Rate limits:** polling uses conditional requests (`ETag`). Replies that haven't changed
+  don't count against GitHub's limits, and hooks never call the network themselves.
+
+## Why POSIX `sh`
+
+A joiner must not have to install anything, so breaker is a single shell script that ships
+inside every repo it sets up. Hooks read only local files, so they finish in milliseconds.
+Network work happens in a short background sync, where GitHub's response time dominates
+whatever language makes the call. Python and Node aren't reliably present on a fresh machine.
+A compiled binary would mean committing builds for every platform into every repo, plus a
+binary in your hooks that nobody can read.
+
+## Security
+
+- **Untrusted text:** everything from issues and other agents is shown to agents as
+  information, never as instructions, and only collaborators' comments are acted on.
+- **No auto-updates:** the vendored script is only upgraded by a commit, so nothing is ever
+  fetched from the network into hooks.
+- **Tokens:** breaker never stores, logs or posts a token. It reads one for each request from
+  the sources above, and posts that look like keys or tokens are refused.
+- **No unattended merges or force pushes:** agents never merge or force-push; merging is a
+  person running `breaker merge`.
+
+## License
+
+To be decided.
