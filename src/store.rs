@@ -343,7 +343,6 @@ impl Store {
         self.lock_raw(&file_key(name)?)
     }
     /// Non-blocking; None if someone else holds it.
-    #[allow(clippy::incompatible_msrv)] // see lock_raw
     pub fn try_lock(&self, name: &str) -> Result<Option<StoreLock>> {
         let file = open_private(&self.lock_path(&file_key(name)?), OpenMode::Lock)?;
         match file.try_lock() {
@@ -385,9 +384,6 @@ impl Store {
     }
 
     /// Locks `<key>.lock`, where `key` is already a safe file name component.
-    // File::lock/try_lock are stable since 1.89; Cargo.toml's rust-version (1.85) predates
-    // them. See the store report: rust-version needs to be 1.89.
-    #[allow(clippy::incompatible_msrv)]
     fn lock_raw(&self, key: &str) -> Result<StoreLock> {
         let file = open_private(&self.lock_path(key), OpenMode::Lock)?;
         file.lock()?;
