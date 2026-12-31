@@ -251,7 +251,7 @@ impl Store {
     }
     pub fn set_cursor(&self, session: &str, seq: u64) -> Result<()> {
         let path = self.dir.join(CURSORS).join(file_key(session)?);
-        atomic_write(&path, seq.to_string().as_bytes())
+        quick_write(&path, seq.to_string().as_bytes())
     }
 
     pub fn put_session(&self, s: &Session) -> Result<()> {
@@ -367,7 +367,7 @@ impl Store {
             Some(last) => now.saturating_sub(last) >= min_secs,
         };
         if allowed {
-            atomic_write(&path, now.to_string().as_bytes())?;
+            quick_write(&path, now.to_string().as_bytes())?;
         }
         Ok(allowed)
     }
@@ -575,6 +575,17 @@ fn open_private(path: &Path, mode: OpenMode) -> io::Result<File> {
 
 /// Writes `bytes` to `path` atomically: temp file in the same directory, fsync, rename.
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_replace(path, bytes, true)
+}
+
+/// Like `atomic_write` (readers never see a partial file) but without fsync. For hot-path
+/// bookkeeping (session cursors, throttle stamps) where losing the latest value in a power
+/// cut only re-shows a few events or allows one extra sync; fsync costs ~5 ms on macOS.
+fn quick_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_replace(path, bytes, false)
+}
+
+fn write_replace(path: &Path, bytes: &[u8], durable: bool) -> Result<()> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let dir = path
         .parent()
@@ -591,7 +602,9 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let result = (|| -> io::Result<()> {
         let mut f = open_private(&tmp, OpenMode::CreateNew)?;
         f.write_all(bytes)?;
-        f.sync_all()?;
+        if durable {
+            f.sync_all()?;
+        }
         drop(f);
         fs::rename(&tmp, path)
     })();
@@ -1032,7 +1045,16 @@ mod tests {
             assert_eq!(s.cursor(name).unwrap(), Some(1), "{name:?}");
             assert!(s.throttle(name, 10, 100).unwrap());
             drop(s.lock(name).unwrap());
-            assert!(s.try_lock(name).unwrap().is_some());
+            // Other tests fork (git, spawn_background); a child holds copies of our lock fds
+            // until it execs, so a just-released lock can look held for a moment.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while s.try_lock(name).unwrap().is_none() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{name:?} stayed locked"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
         }
         assert!(!t.path().join("escape").exists());
         assert!(!t.path().join(".git/escape").exists());
