@@ -15,11 +15,14 @@
 //! `skipped = true`). Never panics on bad data: skip and continue.
 //!
 //! Implementation notes:
-//! - The outbox is flushed BEFORE comments are read, so a `/claim` queued while offline is
-//!   reflected in the snapshot written by the same run.
+//! - The outbox is flushed after the issue listing succeeds but BEFORE comments are read,
+//!   so a `/claim` queued while offline is reflected in the snapshot written by the same
+//!   run, and nothing is flushed while the repo itself is unreachable (GitHub answers 404
+//!   for a private repo the token can't see, which would look like "issue deleted").
 //! - Outbox order is kept per issue: once an item for an issue fails, every later item for
-//!   that issue goes back too (in order), while other issues still flush. Items whose issue
-//!   no longer exists (404/410) are dropped; an auth failure stops the flush.
+//!   that issue goes back too (in order), while other issues still flush. An item is
+//!   dropped only when posting answers 404/410 AND its issue is absent from this run's
+//!   (successful) listing; an auth failure stops the flush.
 //! - Each issue's highest processed comment id is kept as store cursor `sync-issue-<n>`, so
 //!   comments rotated out of events.jsonl are never re-announced. `append_events` dedupes by
 //!   id as a second guard.
@@ -85,13 +88,14 @@ pub fn sync(
         ..SyncReport::default()
     };
 
-    // Outbox first, so what we just posted shows up in this run's snapshot.
-    if can_write {
-        report.posted = flush_outbox(forge, store)?;
-    }
-
+    // Listing first: it proves the repo is reachable before any outbox item can be judged
+    // "gone". Then the outbox, so what we just posted shows up in this run's snapshot.
     let mut issues = forge.list_issues(model::LABEL_BREAKER)?;
     issues.sort_by_key(|i| i.number);
+    if can_write {
+        let listed: HashSet<u64> = issues.iter().map(|i| i.number).collect();
+        report.posted = flush_outbox(forge, store, &listed)?;
+    }
     let previous = store.read_snapshot().unwrap_or_default();
     let rules = ClaimRules {
         expiry_secs: i64::from(cfg.claim_expiry_hours) * 3600,
@@ -199,8 +203,9 @@ pub fn spawn_background(exe: &Path, repo_root: &Path, store: &Store, now: i64) -
 
 // MARK: Outbox
 
-/// Posts queued comments in order. Returns how many were posted.
-fn flush_outbox(forge: &dyn Forge, store: &Store) -> Result<usize> {
+/// Posts queued comments in order. Returns how many were posted. `listed` holds the issue
+/// numbers this run's listing returned; a 404/410 drops an item only for other issues.
+fn flush_outbox(forge: &dyn Forge, store: &Store, listed: &HashSet<u64>) -> Result<usize> {
     let items = store.outbox_take()?;
     let mut posted = 0;
     let mut back: Vec<OutboxItem> = Vec::new();
@@ -213,7 +218,9 @@ fn flush_outbox(forge: &dyn Forge, store: &Store) -> Result<usize> {
         }
         match forge.comment(item.issue, &item.body) {
             Ok(_) => posted += 1,
-            Err(e) if is_gone(&e) => {} // the issue no longer exists: nothing to post to
+            // The repo answered the listing, the issue isn't in it, and posting says it
+            // doesn't exist: nothing to post to.
+            Err(e) if is_gone(&e) && !listed.contains(&item.issue) => {}
             Err(e) => {
                 auth_failed = matches!(e, Error::Auth(_));
                 stalled.insert(item.issue);
@@ -494,9 +501,10 @@ mod tests {
         }
     }
 
-    /// `sync` that retries while skipped. Any process forked by a parallel test holds
-    /// copies of this process's open fds (lock files included) until it execs, so a lock
-    /// we just released can look held for a moment. Production treats skipped as benign.
+    /// `sync` that retries while skipped. A child process spawned by a parallel test (git,
+    /// on platforms where spawning copies the fd table) can hold copies of this process's
+    /// open fds (lock files included) until it execs, so a lock we just released can look
+    /// held for a moment. Production treats skipped as benign.
     fn sync_t(f: &dyn Forge, s: &Store, phases: &[Phase], cfg: &Config, now: i64) -> SyncReport {
         for _ in 0..200 {
             let r = sync(f, s, phases, cfg, now).unwrap();
@@ -538,7 +546,9 @@ mod tests {
     struct Split<'a> {
         read: &'a FakeForge,
         write: &'a FakeForge,
-        fail_comments_on: Option<u64>,
+        /// Posting to this issue fails with this status (404 maps to `Error::NotFound`,
+        /// as GitHubForge does).
+        fail_comments_on: Option<(u64, u16)>,
     }
 
     impl Forge for Split<'_> {
@@ -555,11 +565,15 @@ mod tests {
             self.write.create_issue(t, b, l, m)
         }
         fn comment(&self, i: u64, b: &str) -> Result<Comment> {
-            if self.fail_comments_on == Some(i) {
-                return Err(Error::Http {
-                    status: 503,
-                    message: "flaky".into(),
-                });
+            match self.fail_comments_on {
+                Some((n, 404)) if n == i => return Err(Error::NotFound(format!("issue #{i}"))),
+                Some((n, status)) if n == i => {
+                    return Err(Error::Http {
+                        status,
+                        message: "flaky".into(),
+                    })
+                }
+                _ => {}
             }
             self.write.comment(i, b)
         }
@@ -913,7 +927,7 @@ mod tests {
         let flaky = Split {
             read: &e.forge,
             write: &e.forge,
-            fail_comments_on: Some(bad),
+            fail_comments_on: Some((bad, 503)),
         };
         let queue = [
             ("o0", good, "[arnav/a1] g0"),
@@ -983,39 +997,43 @@ mod tests {
         assert_eq!(e.store.read_snapshot().unwrap().tasks.len(), 1);
     }
 
-    /// A forge that is offline for everything.
-    struct Down;
+    /// A forge that can log in but fails every call with the given error.
+    struct Down(fn() -> Error);
+
+    fn offline() -> Error {
+        Error::Network("offline".into())
+    }
 
     impl Forge for Down {
         fn list_issues(&self, _: &str) -> Result<Vec<Issue>> {
-            Err(Error::Network("offline".into()))
+            Err((self.0)())
         }
         fn list_comments(&self, _: u64) -> Result<Vec<Comment>> {
-            Err(Error::Network("offline".into()))
+            Err((self.0)())
         }
         fn get_issue(&self, _: u64) -> Result<Issue> {
-            Err(Error::Network("offline".into()))
+            Err((self.0)())
         }
         fn create_issue(&self, _: &str, _: &str, _: &[String], _: Option<u64>) -> Result<Issue> {
-            Err(Error::Network("offline".into()))
+            Err((self.0)())
         }
         fn comment(&self, _: u64, _: &str) -> Result<Comment> {
-            Err(Error::Network("offline".into()))
+            Err((self.0)())
         }
         fn set_labels(&self, _: u64, _: &[String]) -> Result<()> {
-            Err(Error::Network("offline".into()))
+            Err((self.0)())
         }
         fn close_issue(&self, _: u64) -> Result<()> {
-            Err(Error::Network("offline".into()))
+            Err((self.0)())
         }
         fn ensure_label(&self, _: &str, _: &str, _: &str) -> Result<()> {
-            Err(Error::Network("offline".into()))
+            Err((self.0)())
         }
         fn create_milestone(&self, _: &str) -> Result<u64> {
-            Err(Error::Network("offline".into()))
+            Err((self.0)())
         }
         fn close_milestone(&self, _: u64) -> Result<()> {
-            Err(Error::Network("offline".into()))
+            Err((self.0)())
         }
         fn login(&self) -> Option<String> {
             Some("arnav".into())
@@ -1032,16 +1050,17 @@ mod tests {
             ..Snapshot::default()
         };
         e.store.write_snapshot(&before).unwrap();
-        let failed = (0..200).any(
-            |_| match sync(&Down, &e.store, &[], &Config::default(), NOW) {
-                Err(_) => true,
-                Ok(r) => {
-                    assert!(r.skipped, "only a (spurious) skip may succeed");
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                    false
-                }
-            },
-        );
+        let failed =
+            (0..200).any(
+                |_| match sync(&Down(offline), &e.store, &[], &Config::default(), NOW) {
+                    Err(_) => true,
+                    Ok(r) => {
+                        assert!(r.skipped, "only a (spurious) skip may succeed");
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        false
+                    }
+                },
+            );
         assert!(failed);
         assert_eq!(outbox_ids(&e.store), ["o0"], "item kept");
         assert_eq!(
@@ -1050,6 +1069,55 @@ mod tests {
             "snapshot untouched"
         );
         assert!(!run(&e, &[]).skipped, "lock released");
+    }
+
+    /// Regression: GitHub answers 404 for a private repo the token can't see, while login
+    /// still succeeds. Queued items must not be judged "gone" and dropped.
+    #[test]
+    fn unreachable_repo_keeps_outbox() {
+        fn hidden() -> Error {
+            Error::NotFound("arnav/breaker (or no access)".into())
+        }
+        let e = env();
+        e.store
+            .outbox_push(item("o0", 1, "/claim arnav/a1"))
+            .unwrap();
+        e.store.outbox_push(item("o1", 2, "[arnav/a1] hi")).unwrap();
+        let failed =
+            (0..200).any(
+                |_| match sync(&Down(hidden), &e.store, &[], &Config::default(), NOW) {
+                    Err(Error::NotFound(_)) => true,
+                    Err(other) => panic!("unexpected error {other:?}"),
+                    Ok(r) => {
+                        assert!(r.skipped, "only a (spurious) skip may succeed");
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        false
+                    }
+                },
+            );
+        assert!(failed);
+        assert_eq!(
+            outbox_ids(&e.store),
+            ["o0", "o1"],
+            "nothing dropped, order kept"
+        );
+    }
+
+    /// Regression: a 404 on an issue the listing just returned is not "gone"; keep it.
+    #[test]
+    fn not_found_on_a_listed_issue_keeps_item() {
+        let e = env();
+        let t = new_task(&e.forge, "P01-T01", "x", TaskStatus::Open);
+        e.store.outbox_push(item("o0", t, "[arnav/a1] a")).unwrap();
+        e.store.outbox_push(item("o1", t, "[arnav/a1] b")).unwrap();
+        let f = Split {
+            read: &e.forge,
+            write: &e.forge,
+            fail_comments_on: Some((t, 404)),
+        };
+        let r = sync_t(&f, &e.store, &[], &Config::default(), NOW);
+        assert_eq!(r.posted, 0);
+        assert_eq!(outbox_ids(&e.store), ["o0", "o1"]);
     }
 
     #[test]
@@ -1117,9 +1185,44 @@ mod tests {
         assert_eq!(s.tasks[0].claim.holder, Some(aid("arnav/a1")));
     }
 
+    /// Env var naming the one test a re-executed test binary should run for real.
+    const ISOLATED_ENV: &str = "BREAKER_SYNC_ISOLATED_TEST";
+
+    /// `spawn_background` forks (setsid runs in `pre_exec`). A forked child holds copies of
+    /// every fd the test binary has open, flock'd store files of other modules' parallel
+    /// tests included, until it execs, which makes their "lock is free again" assertions
+    /// flaky. So these tests run in a fresh copy of the test binary that runs only them.
+    ///
+    /// Returns true inside that copy (run the body). Otherwise re-executes the binary for
+    /// `name` (std spawns it with posix_spawn, no pre_exec), asserts it passed, and returns
+    /// false.
+    fn isolated(name: &str) -> bool {
+        if std::env::var(ISOLATED_ENV).as_deref() == Ok(name) {
+            return true;
+        }
+        let module = module_path!().split_once("::").map_or("", |(_, m)| m);
+        let full = format!("{module}::{name}");
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([full.as_str(), "--exact", "--test-threads=1", "--nocapture"])
+            .env(ISOLATED_ENV, name)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "isolated {full} failed:\n{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        false
+    }
+
     #[cfg(unix)]
     #[test]
     fn spawn_background_is_throttled() {
+        if !isolated("spawn_background_is_throttled") {
+            return;
+        }
         let e = env();
         let dir = tempfile::tempdir().unwrap();
         let exe = Path::new("/usr/bin/true");
@@ -1132,6 +1235,9 @@ mod tests {
     #[test]
     fn spawn_background_runs_detached_with_args() {
         use std::os::unix::fs::PermissionsExt;
+        if !isolated("spawn_background_runs_detached_with_args") {
+            return;
+        }
         let e = env();
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("fake-breaker");
@@ -1168,6 +1274,9 @@ mod tests {
 
     #[test]
     fn spawn_background_reports_missing_exe() {
+        if !isolated("spawn_background_reports_missing_exe") {
+            return;
+        }
         let e = env();
         let dir = tempfile::tempdir().unwrap();
         let missing = Path::new("/nonexistent/breaker");
