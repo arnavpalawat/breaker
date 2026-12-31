@@ -216,7 +216,10 @@ impl Store {
             if line.is_empty() {
                 continue;
             }
-            if let Some(seq) = seq_prefix(line) {
+            // Only a seq whose digits are known complete may end the scan: a line torn
+            // inside its digits (`{"seq":12` of 1239) would otherwise stop it early and
+            // hide the complete lines just above it.
+            if let Some(seq) = complete_seq_prefix(line) {
                 if seq <= after {
                     // Lines are in increasing seq order: nothing earlier can be newer.
                     break;
@@ -237,7 +240,7 @@ impl Store {
     pub fn last_seq(&self) -> Result<u64> {
         let from_file = read_seq_file(&self.dir.join(EVENTS_SEQ));
         let from_lines = read_optional(&self.dir.join(EVENTS))?
-            .and_then(|b| b.rsplit(|&c| c == b'\n').find_map(seq_prefix))
+            .and_then(|b| b.rsplit(|&c| c == b'\n').find_map(complete_seq_prefix))
             .unwrap_or(0);
         Ok(from_file.max(from_lines))
     }
@@ -478,6 +481,17 @@ fn seq_prefix(line: &[u8]) -> Option<u64> {
         return None;
     }
     std::str::from_utf8(&rest[..end]).ok()?.parse().ok()
+}
+
+/// Like [`seq_prefix`], but only when the digits are followed by `,`, so they cannot be
+/// the truncated front of a longer number.
+fn complete_seq_prefix(line: &[u8]) -> Option<u64> {
+    let rest = line.strip_prefix(b"{\"seq\":")?;
+    let end = rest.iter().position(|b| !b.is_ascii_digit())?;
+    if rest[end] != b',' {
+        return None;
+    }
+    seq_prefix(line)
 }
 
 fn read_seq_file(path: &Path) -> u64 {
@@ -816,6 +830,66 @@ mod tests {
         // A cursor in the middle of the corruption still works.
         let (after, _) = s.events_after(1).unwrap();
         assert_eq!(after.len(), 1);
+    }
+
+    #[test]
+    fn line_torn_inside_its_seq_digits_hides_nothing() {
+        // Regression: a crash mid-append left `{"seq":1` (the front of 19) after complete
+        // lines 13..18 that the seq file (still 12) never recorded. The truncated `1` must
+        // not end the backward scan or count as the last stored seq.
+        let (_t, s) = tmp_store();
+        let first: Vec<Event> = (1..=12).map(|i| ev(&format!("a{i}"))).collect();
+        assert_eq!(s.append_events(&first).unwrap(), 12);
+        let mut tail = Vec::new();
+        for seq in 13..=18 {
+            let stored = StoredEvent {
+                seq,
+                event: ev(&format!("b{seq}")),
+            };
+            serde_json::to_writer(&mut tail, &stored).unwrap();
+            tail.push(b'\n');
+        }
+        tail.extend_from_slice(b"{\"seq\":1");
+        let mut f = OpenOptions::new()
+            .append(true)
+            .open(s.dir.join(EVENTS))
+            .unwrap();
+        f.write_all(&tail).unwrap();
+        drop(f);
+        assert_eq!(read_seq_file(&s.dir.join(EVENTS_SEQ)), 12);
+
+        assert_eq!(s.last_seq().unwrap(), 18);
+        let (got, high) = s.events_after(12).unwrap();
+        assert_eq!(
+            got.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            (13..=18).collect::<Vec<_>>()
+        );
+        assert_eq!(high, 18);
+
+        assert_eq!(s.append_events(&[ev("c1")]).unwrap(), 1);
+        let (got, high) = s.events_after(12).unwrap();
+        assert_eq!(
+            got.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            (13..=19).collect::<Vec<_>>()
+        );
+        assert_eq!(high, 19);
+        assert_eq!(s.last_seq().unwrap(), 19);
+    }
+
+    #[test]
+    fn complete_seq_prefix_requires_the_comma() {
+        assert_eq!(complete_seq_prefix(b"{\"seq\":12,\"event\":"), Some(12));
+        assert_eq!(complete_seq_prefix(b"{\"seq\":12,"), Some(12));
+        assert_eq!(complete_seq_prefix(b"{\"seq\":12"), None);
+        assert_eq!(complete_seq_prefix(b"{\"seq\":12\0\0"), None);
+        assert_eq!(complete_seq_prefix(b"{\"seq\":,"), None);
+        assert_eq!(complete_seq_prefix(b"{\"seq\":"), None);
+        assert_eq!(
+            complete_seq_prefix(b"{\"seq\":123456789012345678901,"),
+            None
+        );
+        // The loose form still reserves a torn seq.
+        assert_eq!(seq_prefix(b"{\"seq\":12"), Some(12));
     }
 
     #[test]
