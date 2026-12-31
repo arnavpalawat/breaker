@@ -42,6 +42,8 @@ const MAX_RETRY_WAIT: u64 = 5;
 const MAX_PAGES: usize = 1000;
 /// The ETag cache is cleared when it grows past this many URLs.
 const MAX_CACHE_ENTRIES: usize = 4096;
+/// Page size asked for on every list endpoint.
+const PER_PAGE: usize = 100;
 /// GitHub messages quoted in errors are cut to this many characters.
 const MAX_MESSAGE: usize = 300;
 
@@ -61,6 +63,23 @@ struct Cached {
     etag: String,
     body: String,
     next: Option<String>,
+}
+
+impl Cached {
+    /// True if revalidating this entry with `If-None-Match` is safe for pagination.
+    ///
+    /// A page's ETag covers only its own body. When the cached page is the last one
+    /// and full (`PER_PAGE` items, no `next`), a new item lands on a page that does
+    /// not exist yet, page 1 stays unchanged and GitHub answers 304, so the walk
+    /// would stop early. Such pages are fetched unconditionally instead.
+    fn revalidatable(&self) -> bool {
+        self.next.is_some() || !is_full_page(&self.body)
+    }
+}
+
+/// True if `body` is a JSON array holding at least `PER_PAGE` items.
+fn is_full_page(body: &str) -> bool {
+    serde_json::from_str::<Vec<serde::de::IgnoredAny>>(body).is_ok_and(|v| v.len() >= PER_PAGE)
 }
 
 /// One successful reply: its body and the `rel="next"` link, if any.
@@ -175,7 +194,11 @@ impl GitHub {
                 req = req.set("Authorization", &format!("Bearer {}", c.token));
             }
             let cached = if is_get {
-                self.cache.lock().ok().and_then(|c| c.get(url).cloned())
+                self.cache
+                    .lock()
+                    .ok()
+                    .and_then(|c| c.get(url).cloned())
+                    .filter(Cached::revalidatable)
             } else {
                 None
             };
@@ -192,10 +215,13 @@ impl GitHub {
                 Ok(resp) => {
                     let next = next_link(&resp.all("link").join(","));
                     if resp.status() == 304 {
+                        // The 304's own Link header is fresher than the cached one: a
+                        // new page may have appeared after an unchanged first page.
+                        let has_link = !resp.all("link").is_empty();
                         return match cached {
                             Some(c) => Ok(Page {
                                 body: c.body,
-                                next: c.next,
+                                next: if has_link { next } else { c.next },
                             }),
                             None => Err(Error::Http {
                                 status: 304,
@@ -541,7 +567,7 @@ fn bad_shape(what: String) -> Error {
 impl Forge for GitHub {
     fn list_issues(&self, label: &str) -> Result<Vec<Issue>> {
         let url = self.repo_url(&format!(
-            "/issues?state=all&labels={}&sort=created&direction=asc&per_page=100",
+            "/issues?state=all&labels={}&sort=created&direction=asc&per_page={PER_PAGE}",
             encode(label)
         ));
         let mut issues: Vec<Issue> = self
@@ -556,7 +582,7 @@ impl Forge for GitHub {
     }
 
     fn list_comments(&self, issue: u64) -> Result<Vec<Comment>> {
-        let url = self.repo_url(&format!("/issues/{issue}/comments?per_page=100"));
+        let url = self.repo_url(&format!("/issues/{issue}/comments?per_page={PER_PAGE}"));
         let mut comments: Vec<Comment> = self
             .get_all(&url)?
             .iter()
@@ -657,7 +683,7 @@ impl Forge for GitHub {
             // failure): reuse it.
             Err(e @ Error::Http { status: 422, .. }) => {
                 let existing = self
-                    .get_all(&self.repo_url("/milestones?state=all&per_page=100"))
+                    .get_all(&self.repo_url(&format!("/milestones?state=all&per_page={PER_PAGE}")))
                     .ok()
                     .and_then(|ms| {
                         ms.iter()
@@ -1004,6 +1030,102 @@ mod tests {
         assert_eq!(reqs[0].header("if-none-match"), None);
         assert_eq!(reqs[2].header("if-none-match"), Some("\"a\""));
         assert_eq!(reqs[3].header("if-none-match"), Some("\"b\""));
+    }
+
+    /// A thread that ended on a full page (100 comments) and then grew to 101:
+    /// page 1 is unchanged, so GitHub answers 304, but the new comment is on page 2.
+    fn full_page_then_growth(link_on_304: bool) -> (Mock, Vec<Comment>, Vec<Comment>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let polls = AtomicUsize::new(0);
+        let m = mock(move |req, base| {
+            let page1: Vec<Value> = (1..=100).map(|i| comment_json(i, "amy", "OWNER")).collect();
+            if req.path.contains("page=2") {
+                return resp(
+                    200,
+                    &json!([comment_json(101, "bob", "MEMBER")]).to_string(),
+                );
+            }
+            let n = polls.fetch_add(1, Ordering::SeqCst);
+            let link = format!("<{base}/repos/o/r/issues/4/comments?page=2>; rel=\"next\"");
+            if n == 0 {
+                return resp(200, &Value::Array(page1).to_string()).h("ETag", "\"p1\"");
+            }
+            if req.header("if-none-match") == Some("\"p1\"") {
+                let r = resp(304, "");
+                return if link_on_304 { r.h("Link", &link) } else { r };
+            }
+            resp(200, &Value::Array(page1).to_string())
+                .h("ETag", "\"p1\"")
+                .h("Link", &link)
+        });
+        let g = client(&m, cred());
+        let first = g.list_comments(4).unwrap();
+        let second = g.list_comments(4).unwrap();
+        (m, first, second)
+    }
+
+    #[test]
+    fn full_last_page_is_refetched_without_if_none_match() {
+        let (m, first, second) = full_page_then_growth(false);
+        assert_eq!(first.len(), 100);
+        assert_eq!(second.len(), 101);
+        assert_eq!(second.last().unwrap().id, 101);
+        let reqs = m.requests();
+        assert_eq!(reqs[1].header("if-none-match"), None);
+    }
+
+    #[test]
+    fn link_on_a_304_overrides_the_cached_next() {
+        // Page 1 holds 99 items, so it is revalidated; the 304 carries a new next link.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let polls = AtomicUsize::new(0);
+        let m = mock(move |req, base| {
+            if req.path.contains("page=2") {
+                return resp(
+                    200,
+                    &json!([comment_json(200, "bob", "MEMBER")]).to_string(),
+                );
+            }
+            if polls.fetch_add(1, Ordering::SeqCst) == 0 {
+                let page: Vec<Value> = (1..=99).map(|i| comment_json(i, "amy", "OWNER")).collect();
+                return resp(200, &Value::Array(page).to_string()).h("ETag", "\"p1\"");
+            }
+            assert_eq!(req.header("if-none-match"), Some("\"p1\""));
+            resp(304, "").h(
+                "Link",
+                &format!("<{base}/repos/o/r/issues/4/comments?page=2>; rel=\"next\""),
+            )
+        });
+        let g = client(&m, cred());
+        assert_eq!(g.list_comments(4).unwrap().len(), 99);
+        let second = g.list_comments(4).unwrap();
+        assert_eq!(second.len(), 100);
+        assert_eq!(second.last().unwrap().id, 200);
+    }
+
+    #[test]
+    fn full_page_with_link_on_304_also_sees_the_new_page() {
+        let (_, _, second) = full_page_then_growth(true);
+        assert_eq!(second.len(), 101);
+    }
+
+    #[test]
+    fn full_page_detection() {
+        let full = Value::Array(vec![json!({}); PER_PAGE]).to_string();
+        let short = Value::Array(vec![json!({}); PER_PAGE - 1]).to_string();
+        assert!(is_full_page(&full));
+        assert!(!is_full_page(&short));
+        assert!(!is_full_page("{\"a\":1}"));
+        assert!(!is_full_page("not json"));
+        let c = |body: &str, next: Option<&str>| Cached {
+            etag: "e".into(),
+            body: body.into(),
+            next: next.map(str::to_string),
+        };
+        assert!(!c(&full, None).revalidatable());
+        assert!(c(&full, Some("u")).revalidatable());
+        assert!(c(&short, None).revalidatable());
+        assert!(c("{}", None).revalidatable());
     }
 
     #[test]
