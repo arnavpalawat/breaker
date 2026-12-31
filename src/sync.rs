@@ -851,7 +851,9 @@ mod tests {
         for (i, b) in queued.iter().enumerate() {
             e.store.outbox_push(item(&format!("o{i}"), t, b)).unwrap();
         }
-        let r = run(&e, &[]);
+        // The fake stamps posted comments with the real clock, so sync at that time.
+        let now = crate::clock::now();
+        let r = sync(&e.forge, &e.store, &[], &Config::default(), now).unwrap();
         assert_eq!(r.posted, 3);
         assert!(outbox_ids(&e.store).is_empty());
         assert_eq!(bodies(&e.forge, t), queued);
@@ -924,7 +926,8 @@ mod tests {
     fn read_only_mode_reads_but_keeps_outbox() {
         let e = env();
         let t = new_task(&e.forge, "P01-T01", "x", TaskStatus::Open);
-        e.forge.comment(t, "/claim arnav/a1").unwrap();
+        e.forge
+            .comment_as(t, "arnav", Association::Owner, NOW, "/claim arnav/a1");
         e.store.outbox_push(item("o0", t, "[arnav/a1] hi")).unwrap();
         let no_cred = FakeForge::read_only();
         let ro = Split {
@@ -1075,7 +1078,8 @@ mod tests {
         }
         let e = env();
         let t = new_task(&e.forge, "P01-T01", "x", TaskStatus::Claimed);
-        e.forge.comment(t, "/claim arnav/a1").unwrap();
+        e.forge
+            .comment_as(t, "arnav", Association::Owner, NOW, "/claim arnav/a1");
         run(&e, &[]);
         let r = sync(
             &NoComments(&e.forge),
@@ -1110,11 +1114,11 @@ mod tests {
         let script = dir.path().join("fake-breaker");
         let out = dir.path().join("out");
         let o = out.display();
-        // Records args, cwd and whether it leads its own session (pid == sid).
+        // Records args, cwd, and its process group and pid (setsid makes them equal).
         std::fs::write(
             &script,
             format!(
-                "#!/bin/sh\n{{ echo \"$@\"; pwd; ps -o sid= -p $$ | tr -d ' '; echo $$; }} \
+                "#!/bin/sh\n{{ echo \"$@\"; pwd; ps -o pgid= -p $$ | tr -d ' '; echo $$; }} \
                  > '{o}.tmp'\nmv '{o}.tmp' '{o}'\n"
             ),
         )
@@ -1136,7 +1140,7 @@ mod tests {
             std::fs::canonicalize(lines[1]).unwrap(),
             std::fs::canonicalize(dir.path()).unwrap()
         );
-        assert_eq!(lines[2], lines[3], "child is a session leader (setsid)");
+        assert_eq!(lines[2], lines[3], "child leads its own group (setsid)");
     }
 
     #[test]
