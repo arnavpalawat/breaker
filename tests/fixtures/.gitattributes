@@ -1,0 +1,2 @@
+# Fixtures are byte-exact (CRLF fixtures included): never normalize line endings.
+* -text
