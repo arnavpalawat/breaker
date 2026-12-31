@@ -143,6 +143,12 @@ pub mod testing {
         pub dir: tempfile::TempDir,
     }
 
+    impl Default for Sandbox {
+        fn default() -> Self {
+            Sandbox::new()
+        }
+    }
+
     impl Sandbox {
         pub fn new() -> Sandbox {
             Sandbox {
