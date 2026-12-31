@@ -64,7 +64,10 @@ enum Cmd {
     PlanPublish {
         phase: PhaseId,
     },
-    Lint,
+    Lint {
+        /// `--commit <file|->`: check a commit message instead of the plan.
+        commit: Option<String>,
+    },
     Next,
     Claim {
         task: TaskId,
@@ -150,9 +153,10 @@ const COMMANDS: &[CmdHelp] = &[
     },
     CmdHelp {
         key: "lint",
-        usage: "breaker lint",
+        usage: "breaker lint [--commit <file|->]",
         about: "Check every phase and task file against .breaker/STRUCTURE.md.",
-        details: "Exits 1 when any rule is broken.",
+        details: "With --commit, check one commit message (a file, or - for stdin) against the \
+                  commit rules instead. Exits 1 when any rule is broken.",
         internal: true,
     },
     CmdHelp {
@@ -540,11 +544,17 @@ fn parse(args: Vec<OsString>) -> Result<Cmd> {
                 phase: parse_id("plan publish", r.exactly_one("plan publish", "PNN")?)?,
             }
         }
-        k @ ("lint" | "next" | "ready" | "release" | "status" | "doctor" | "version") => {
+        "lint" => {
+            let r = rest_or_help!("lint", &[opt("commit", None)]);
+            r.none("lint")?;
+            Cmd::Lint {
+                commit: r.get("commit").map(str::to_string),
+            }
+        }
+        k @ ("next" | "ready" | "release" | "status" | "doctor" | "version") => {
             let r = rest_or_help!(k, &[]);
             r.none(k)?;
             match k {
-                "lint" => Cmd::Lint,
                 "next" => Cmd::Next,
                 "ready" => Cmd::Ready,
                 "release" => Cmd::Release,
@@ -716,7 +726,11 @@ fn execute(cmd: Cmd, out: &mut dyn Write) -> Result<i32> {
         }
         Cmd::Hook { event } => Ok(hook_cli(Some(&OsString::from(event)))),
         Cmd::Githook { name, args } => Ok(githook_cli(&name, &args)),
-        Cmd::Lint => lint_at(&cwd()?, out),
+        Cmd::Lint { commit: None } => lint_at(&cwd()?, out),
+        Cmd::Lint { commit: Some(src) } => {
+            let msg = read_commit_message(&src, &mut std::io::stdin().lock())?;
+            Ok(lint_commit_message(&msg, out))
+        }
         Cmd::Init { dry_run } => init_cmd(&cwd()?, dry_run, out),
         Cmd::Uninstall { dry_run } => uninstall_cmd(&cwd()?, dry_run, out),
         Cmd::Doctor => Ok(doctor_at(&cwd()?, &env_var, out)),
@@ -1166,6 +1180,42 @@ fn build_ctx_at(cwd: &Path, env: &dyn Fn(&str) -> Option<String>) -> Result<Ctx>
 }
 
 // MARK: Local-only commands
+
+/// Reads a commit message from `src` (a path, or `-` for `stdin`), at most 1 MiB.
+fn read_commit_message(src: &str, stdin: &mut dyn std::io::Read) -> Result<String> {
+    use std::io::Read;
+    const MAX: u64 = 1 << 20;
+    let mut buf = Vec::new();
+    if src == "-" {
+        stdin.take(MAX + 1).read_to_end(&mut buf)?;
+    } else {
+        let f = std::fs::File::open(src)
+            .map_err(|e| Error::Usage(format!("can't read commit message {src}: {e}")))?;
+        f.take(MAX + 1).read_to_end(&mut buf)?;
+    }
+    if buf.len() as u64 > MAX {
+        return Err(Error::Usage("commit message is larger than 1 MiB".into()));
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn lint_commit_message(msg: &str, out: &mut dyn Write) -> i32 {
+    let problems = crate::commit::lint(msg);
+    for p in &problems {
+        w!(out, "{}: {}", p.rule, p.message);
+    }
+    if problems.is_empty() {
+        w!(out, "commit message: ok");
+        0
+    } else {
+        w!(
+            out,
+            "commit message: {} problem(s); see .breaker/STRUCTURE.md, \"Commit messages\"",
+            problems.len()
+        );
+        1
+    }
+}
 
 fn lint_at(cwd: &Path, out: &mut dyn Write) -> Result<i32> {
     let root = locate(cwd)?.toplevel;
@@ -1764,7 +1814,13 @@ mod tests {
                 &["plan", "publish", "P02"],
                 Cmd::PlanPublish { phase: PhaseId(2) },
             ),
-            (&["lint"], Cmd::Lint),
+            (&["lint"], Cmd::Lint { commit: None }),
+            (
+                &["lint", "--commit", "-"],
+                Cmd::Lint {
+                    commit: Some("-".into()),
+                },
+            ),
             (&["next"], Cmd::Next),
             (
                 &["claim", "P02-T03"],
@@ -2301,5 +2357,33 @@ mod tests {
             .to_string()
             .contains("not GitHub"));
         assert!(f.comment(1, "x").is_err());
+    }
+
+    #[test]
+    fn lint_commit_reads_stdin_or_a_file_and_reports_rules() {
+        let mut out = Vec::new();
+        assert_eq!(lint_commit_message("Add login\n", &mut out), 0);
+        assert!(String::from_utf8_lossy(&out).contains("commit message: ok"));
+        let mut out = Vec::new();
+        assert_eq!(lint_commit_message("added login.\n", &mut out), 1);
+        let text = String::from_utf8_lossy(&out).into_owned();
+        assert!(
+            text.contains("subject-capital") && text.contains("subject-period"),
+            "{text}"
+        );
+
+        let mut stdin: &[u8] = b"Add x\n";
+        assert_eq!(read_commit_message("-", &mut stdin).unwrap(), "Add x\n");
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("MSG");
+        std::fs::write(&f, "Fix y\n").unwrap();
+        let mut none: &[u8] = b"";
+        assert_eq!(
+            read_commit_message(f.to_str().unwrap(), &mut none).unwrap(),
+            "Fix y\n"
+        );
+        assert!(read_commit_message("/nonexistent/msg", &mut none).is_err());
+        let big = vec![b'a'; (1 << 20) + 2];
+        assert!(read_commit_message("-", &mut big.as_slice()).is_err());
     }
 }
