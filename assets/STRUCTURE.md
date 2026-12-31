@@ -137,7 +137,7 @@ needs; nothing that only makes sense to whoever wrote it.
 | Key / section | Rules |
 |---|---|
 | `task` | `PNN-TNN`, equal to the file and directory numbers. |
-| `title` | Imperative, ≤ ~60 chars; becomes the commit subject and issue title (`title-required`). |
+| `title` | Imperative ("Add …", not "Added"/"Adds"), ≤ 54 chars, no final period; becomes the commit subject and issue title (`title-required`, `title-commit`). |
 | `issue` | Empty; `breaker plan publish` fills it. Never reuse a number (`issue-duplicate`). |
 | `depends_on` | Task ids that must merge first (section 8). |
 | `areas` | Files and folders this task may change. Folders end with `/` and cover everything below. Relative to the repo root; no `..`, `\`, `//`, leading `/`, or globs (`areas-empty`, `areas-format`). Hooks block edits outside them. |
@@ -254,6 +254,7 @@ Rotates refresh tokens on every use and rejects a reused token by revoking the f
 | `id-duplicate` | no two phases or tasks share an id | error |
 | `slug-format` | slug is `[a-z0-9]` words joined by `-`, ≤ 40 chars | error |
 | `title-required` | every phase and task has a title | error |
+| `title-commit` | task titles pass the commit subject rules (section 15); a phase's `Plan phase PNN: <title>` fits 72 chars | error |
 | `required-sections` | task: Goal and ≥ 1 Acceptance bullet; phase: Goal and ≥ 1 Exit criteria bullet | error |
 | `acceptance-nonempty` | no empty or placeholder (`TODO`, `TBD`, `...`) Acceptance / Exit criteria bullet | error |
 | `task-size` | `size: L` | error |
@@ -268,3 +269,36 @@ Rotates refresh tokens on every use and rejects a reused token by revoking the f
 
 Parse errors (bad front matter, unknown key, missing `size`, duplicate section) are not lint
 issues: they stop every command and name the file and line to fix.
+
+## 15. Commit messages
+
+Every task lands as exactly one commit, so its message is the changelog. `breaker ready`
+writes it; nobody types it. The format:
+
+```text
+Add refresh token rotation (P02-T03, #43)
+
+Rotates refresh tokens on every use and rejects a reused token by
+revoking the family.
+
+Breaker-Task: P02-T03
+```
+
+- **Subject:** the task title, then ` (PNN-TNN, #issue)`. At most 72 characters, capitalized,
+  imperative mood ("Add", "Fix", "Remove": what applying the commit does), no final period.
+  Placeholders like "WIP", "misc" or "stuff" are refused.
+- **Body:** the first paragraph of `## Outcome`, re-wrapped at 72 columns. Say what changed
+  and how it was verified. It is required.
+- **Trailer:** exactly one `Breaker-Task: PNN-TNN`, in the last paragraph. Other trailers
+  (`Co-Authored-By: …`) may follow it.
+- **Other commits breaker makes:** `Plan phase PNN: <title>` (plan publish) and
+  `Merge branch 'phase/PNN-slug'` (phase merge). Commits on a `task/*` branch before
+  `breaker ready` can say anything; `ready` squashes them.
+- **Where it's enforced:** `breaker lint` checks titles (`title-commit`) before publishing;
+  `breaker ready` refuses to write a message that breaks a rule and changes nothing;
+  `breaker merge` blocks a task whose commit breaks one (for example a hand-made commit).
+  `breaker lint --commit <file>` checks any message (use `-` for stdin).
+
+Rule ids in errors: `subject-empty`, `subject-length`, `subject-capital`,
+`subject-imperative`, `subject-period`, `blank-line`, `body-width`, `secret`, `task-suffix`,
+`task-trailer`, `body-required`.

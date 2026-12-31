@@ -132,6 +132,10 @@ pub const RULES: &[(&str, &str)] = &[
     ),
     ("title-required", "every phase and task has a title"),
     (
+        "title-commit",
+        "titles fit the commit rules: imperative task titles, short enough for the subject",
+    ),
+    (
         "required-sections",
         "task: Goal, Acceptance; phase: Goal, Exit criteria",
     ),
@@ -1351,6 +1355,16 @@ impl<'a> Linter<'a> {
         self.slug(pp, &p.slug);
         if p.title.trim().is_empty() {
             self.push(pp, "title-required", "the phase has no title".into());
+        } else {
+            let subject = crate::commit::plan_message(p.id, &p.title);
+            let n = subject.trim_end().chars().count();
+            if n > crate::commit::SUBJECT_MAX {
+                let m = format!(
+                    "the plan commit subject would be {n} characters (max {}): shorten the title",
+                    crate::commit::SUBJECT_MAX
+                );
+                self.push(pp, "title-commit", m);
+            }
         }
         if p.goal.trim().is_empty() {
             self.push(pp, "required-sections", "`## Goal` is empty".into());
@@ -1418,6 +1432,10 @@ impl<'a> Linter<'a> {
         self.slug(tp, &t.slug);
         if t.title.trim().is_empty() {
             self.push(tp, "title-required", "the task has no title".into());
+        } else {
+            for p in crate::commit::title_problems(&t.title) {
+                self.push(tp, "title-commit", format!("{} ({})", p.message, p.rule));
+            }
         }
         if t.goal.trim().is_empty() {
             self.push(tp, "required-sections", "`## Goal` is empty".into());
@@ -2552,6 +2570,27 @@ milestone: 3\ndepends_on: [P01]\n---\n\n## Goal\n\nShip the feature.\n\n## Scope
             "{r:?}"
         );
         assert!(r.contains(&"name-matches-frontmatter"));
+    }
+
+    #[test]
+    fn lint_titles_against_the_commit_rules() {
+        let mut plan = clean_plan();
+        plan[0].tasks[0].title = "Added login.".into();
+        plan[0].tasks[1].title = "Add ".to_string() + &"x".repeat(60);
+        plan[1].doc.title = "A".repeat(60);
+        let issues = lint(&plan);
+        let titles: Vec<_> = issues.iter().filter(|i| i.rule == "title-commit").collect();
+        assert_eq!(titles.len(), 4, "{issues:?}");
+        let text = format!("{issues:?}");
+        assert!(
+            text.contains("subject-imperative") && text.contains("subject-period"),
+            "{text}"
+        );
+        assert!(
+            text.contains("subject-length") && text.contains("plan commit subject"),
+            "{text}"
+        );
+        assert!(lint(&clean_plan()).iter().all(|i| i.rule != "title-commit"));
     }
 
     #[test]

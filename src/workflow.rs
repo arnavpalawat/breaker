@@ -38,6 +38,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use crate::claims::{self, BotCommand, ClaimRules};
+use crate::commit;
 use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::forge::Forge;
@@ -373,23 +374,6 @@ fn refuse_secrets(text: &str) -> Result<()> {
     Ok(())
 }
 
-/// The first paragraph of `text`: leading blank lines skipped, up to the next blank line.
-fn first_paragraph(text: &str) -> String {
-    text.lines()
-        .map(str::trim_end)
-        .skip_while(|l| l.trim().is_empty())
-        .take_while(|l| !l.trim().is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-/// The exact squash commit message `ready` writes.
-fn ready_message(title: &str, task: TaskId, issue: u64, outcome: &str) -> String {
-    let subject = sanitize::one_line(title, 200);
-    let body = first_paragraph(outcome);
-    format!("{subject} ({task}, #{issue})\n\n{body}\n\nBreaker-Task: {task}\n")
-}
-
 /// The task of the current worktree, or of the live session registered for it.
 fn task_here(ctx: &Ctx) -> Result<TaskId> {
     if let Some(t) = current_task(ctx) {
@@ -676,7 +660,7 @@ pub fn plan_publish(ctx: &Ctx, phase: PhaseId) -> Result<Vec<u64>> {
     }
     plan::save_phase(p)?;
 
-    let msg = format!("Plan phase {}: {}", p.doc.id, p.doc.title);
+    let msg = commit::plan_message(p.doc.id, &p.doc.title);
     commit_plan(ctx, &p.doc.branch, &phase_dir, &msg)?;
     push_phase_branch(&root_git(ctx), &p.doc.branch)?;
     Ok(created)
@@ -1049,6 +1033,14 @@ pub fn ready(ctx: &Ctx) -> Result<TaskId> {
         None => find_issue(&task_issues(ctx)?, task)?.number,
     };
     ensure_not_held_by_other(ctx, task, issue)?;
+    // Build (and check) the message before touching the index, so a refusal changes nothing.
+    let msg = commit::task_message(&doc.title, task, issue, &doc.outcome).map_err(|p| {
+        Error::Other(format!(
+            "the commit message for {task} breaks the commit rules (see .breaker/STRUCTURE.md, \"Commit messages\"):\n{}\nFix the title or `## Outcome` in {}, then run `breaker ready` again",
+            commit::describe(&p),
+            rel_path(&wt, &doc.path)
+        ))
+    })?;
 
     let untracked = g.run(&["ls-files", "--others", "--exclude-standard"])?;
     if !untracked.is_empty() {
@@ -1076,7 +1068,6 @@ pub fn ready(ctx: &Ctx) -> Result<TaskId> {
         )));
     }
 
-    let msg = ready_message(&doc.title, task, issue, &doc.outcome);
     g.run(&["reset", "--quiet", "--soft", &base])?;
     let o = g.run_opts(
         &["commit", "--quiet", "--cleanup=whitespace", "-F", "-"],
@@ -1543,16 +1534,6 @@ mod tests {
             vec!["bug", "breaker", "breaker:task", "breaker:ready"]
         );
         assert_eq!(with_status(&[], TaskStatus::Open), vec!["breaker:open"]);
-    }
-
-    #[test]
-    fn first_paragraph_and_message_format() {
-        assert_eq!(first_paragraph("\n\n  One\ntwo  \n\nthree"), "  One\ntwo");
-        assert_eq!(first_paragraph(""), "");
-        assert_eq!(
-            ready_message("Add login", tid("P02-T03"), 43, "Did it.\n\nMore."),
-            "Add login (P02-T03, #43)\n\nDid it.\n\nBreaker-Task: P02-T03\n"
-        );
     }
 
     #[test]
