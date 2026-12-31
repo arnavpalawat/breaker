@@ -501,9 +501,10 @@ mod tests {
         }
     }
 
-    /// `sync` that retries while skipped. Any process forked by a parallel test holds
-    /// copies of this process's open fds (lock files included) until it execs, so a lock
-    /// we just released can look held for a moment. Production treats skipped as benign.
+    /// `sync` that retries while skipped. A child process spawned by a parallel test (git,
+    /// on platforms where spawning copies the fd table) can hold copies of this process's
+    /// open fds (lock files included) until it execs, so a lock we just released can look
+    /// held for a moment. Production treats skipped as benign.
     fn sync_t(f: &dyn Forge, s: &Store, phases: &[Phase], cfg: &Config, now: i64) -> SyncReport {
         for _ in 0..200 {
             let r = sync(f, s, phases, cfg, now).unwrap();
@@ -1184,9 +1185,44 @@ mod tests {
         assert_eq!(s.tasks[0].claim.holder, Some(aid("arnav/a1")));
     }
 
+    /// Env var naming the one test a re-executed test binary should run for real.
+    const ISOLATED_ENV: &str = "BREAKER_SYNC_ISOLATED_TEST";
+
+    /// `spawn_background` forks (setsid runs in `pre_exec`). A forked child holds copies of
+    /// every fd the test binary has open, flock'd store files of other modules' parallel
+    /// tests included, until it execs, which makes their "lock is free again" assertions
+    /// flaky. So these tests run in a fresh copy of the test binary that runs only them.
+    ///
+    /// Returns true inside that copy (run the body). Otherwise re-executes the binary for
+    /// `name` (std spawns it with posix_spawn, no pre_exec), asserts it passed, and returns
+    /// false.
+    fn isolated(name: &str) -> bool {
+        if std::env::var(ISOLATED_ENV).as_deref() == Ok(name) {
+            return true;
+        }
+        let module = module_path!().split_once("::").map_or("", |(_, m)| m);
+        let full = format!("{module}::{name}");
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([full.as_str(), "--exact", "--test-threads=1", "--nocapture"])
+            .env(ISOLATED_ENV, name)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "isolated {full} failed:\n{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        false
+    }
+
     #[cfg(unix)]
     #[test]
     fn spawn_background_is_throttled() {
+        if !isolated("spawn_background_is_throttled") {
+            return;
+        }
         let e = env();
         let dir = tempfile::tempdir().unwrap();
         let exe = Path::new("/usr/bin/true");
@@ -1199,6 +1235,9 @@ mod tests {
     #[test]
     fn spawn_background_runs_detached_with_args() {
         use std::os::unix::fs::PermissionsExt;
+        if !isolated("spawn_background_runs_detached_with_args") {
+            return;
+        }
         let e = env();
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("fake-breaker");
@@ -1235,6 +1274,9 @@ mod tests {
 
     #[test]
     fn spawn_background_reports_missing_exe() {
+        if !isolated("spawn_background_reports_missing_exe") {
+            return;
+        }
         let e = env();
         let dir = tempfile::tempdir().unwrap();
         let missing = Path::new("/nonexistent/breaker");
