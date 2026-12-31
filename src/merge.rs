@@ -28,7 +28,9 @@
 //!   are pushed in one `git push --atomic`.
 //! - A task whose change is already on the phase branch (`git cherry`: same patch id) counts
 //!   as landed without a new commit, so re-running after a failed label update finishes the
-//!   job instead of blocking the task.
+//!   job instead of blocking the task. Likewise a task whose cherry-pick comes out empty
+//!   (its change is already on the tip under another patch id). An empty task commit
+//!   (same tree as its parent) is blocked.
 //! - Test output in a blocked comment is the LAST 20 lines (where failures are reported),
 //!   each sanitized; lines that look like credentials are replaced.
 //! - Only one `breaker merge` runs per clone at a time (store lock "merge").
@@ -393,6 +395,13 @@ fn try_land(
     {
         return Ok(one_commit());
     }
+    // A commit that changes nothing has nothing to land; a person should look at it.
+    let tree = |rev: &str| wt.run(&["rev-parse", &format!("{rev}^{{tree}}")]);
+    if tree(task_sha)? == tree(parent)? {
+        return Ok(blocked(format!(
+            "{tb} is an empty commit: it changes nothing on {phase_branch}"
+        )));
+    }
     // Already on the phase branch (same patch id), e.g. a re-run after labels failed.
     let cherry = wt.run(&["cherry", tip, task_sha, parent])?;
     if cherry.lines().any(|l| l.starts_with('-')) {
@@ -402,7 +411,16 @@ fn try_land(
     let o = wt.run_opts(&["cherry-pick", "--no-edit", task_sha], None, &[])?;
     if o.status != 0 {
         let files = conflicted_files(wt);
+        // No conflict and nothing staged: the change is already on the tip under another
+        // patch id (e.g. another task made the same edit). Like the `git cherry` case above,
+        // it counts as landed with no new commit.
+        let empty = files.is_empty() && wt.ok(&["diff", "--quiet", "--cached", "HEAD"]);
         let _ = wt.run_opts(&["cherry-pick", "--abort"], None, &[]);
+        if empty {
+            // `--abort` of an empty pick is not guaranteed to reset everything; make sure.
+            wt.run(&["reset", "-q", "--hard", tip])?;
+            return Ok(Outcome::Landed(tip.to_string()));
+        }
         if files.is_empty() {
             return Err(Error::Git {
                 args: format!("cherry-pick {tb}"),
@@ -1061,6 +1079,90 @@ mod tests {
         assert_eq!(w.origin_sha(PHASE), before);
         assert_eq!(w.status(i1), Some(TaskStatus::Blocked));
         assert_eq!(w.comments(i1).len(), 1);
+    }
+
+    /// Pushes `task/<id>` as ONE commit writing every `(file, content)` (none: an empty
+    /// commit) on top of the phase tip.
+    fn one_commit_task(w: &World, id: TaskId, files: &[(&str, &str)]) {
+        let a = &w.agent.cwd;
+        let tb = task_branch(id);
+        run(a, &["fetch", "-q", "origin"]);
+        run(
+            a,
+            &["checkout", "-q", "-B", &tb, &format!("origin/{PHASE}")],
+        );
+        for (file, content) in files {
+            std::fs::write(a.join(file), content).unwrap();
+        }
+        run(a, &["add", "."]);
+        run(
+            a,
+            &[
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                &format!("Task {id} part 0\n\nBreaker-Task: {id}"),
+            ],
+        );
+        run(a, &["push", "-q", "-f", "origin", &tb]);
+    }
+
+    #[test]
+    fn task_whose_change_is_already_on_the_tip_counts_as_landed_and_the_rest_land() {
+        // Regression: an empty cherry-pick (same change, different patch id) used to abort
+        // the whole run with Error::Git before the push.
+        let w = World::new();
+        let before = w.origin_sha(PHASE);
+        let i1 = w.task_issue(t(1), TaskStatus::Ready);
+        let i2 = w.task_issue(t(2), TaskStatus::Ready);
+        let i3 = w.task_issue(t(3), TaskStatus::Ready);
+        one_commit_task(&w, t(1), &[("shared.txt", "x\n"), ("a.txt", "a\n")]);
+        one_commit_task(&w, t(2), &[("shared.txt", "x\n")]);
+        one_commit_task(&w, t(3), &[("three.txt", "3\n")]);
+
+        let r = merge_ready(&w.ctx(None), false).unwrap();
+        assert_eq!(r.landed, vec![t(1), t(2), t(3)]);
+        assert!(r.blocked.is_empty(), "{:?}", r.blocked);
+        assert_eq!(
+            w.subjects(&format!("{before}..{PHASE}")),
+            vec!["Task P01-T01 part 0", "Task P01-T03 part 0"]
+        );
+        for i in [i1, i2, i3] {
+            assert_eq!(w.status(i), Some(TaskStatus::Merged));
+            assert_eq!(w.issue(i).state, IssueState::Closed);
+        }
+        w.assert_scratch_gone();
+    }
+
+    #[test]
+    fn empty_task_commit_is_blocked_and_the_rest_land() {
+        // Regression: an empty task commit used to abort the whole run with Error::Git.
+        let w = World::new();
+        let before = w.origin_sha(PHASE);
+        let i1 = w.task_issue(t(1), TaskStatus::Ready);
+        let i3 = w.task_issue(t(3), TaskStatus::Ready);
+        one_commit_task(&w, t(1), &[]);
+        one_commit_task(&w, t(3), &[("three.txt", "3\n")]);
+
+        let r = merge_ready(&w.ctx(None), false).unwrap();
+        assert_eq!(r.landed, vec![t(3)]);
+        assert_eq!(r.blocked.len(), 1);
+        assert_eq!(r.blocked[0].0, t(1));
+        assert!(
+            r.blocked[0].1.contains("empty commit"),
+            "{}",
+            r.blocked[0].1
+        );
+        assert_eq!(
+            w.subjects(&format!("{before}..{PHASE}")),
+            vec!["Task P01-T03 part 0"]
+        );
+        assert_eq!(w.status(i1), Some(TaskStatus::Blocked));
+        assert_eq!(w.issue(i1).state, IssueState::Open);
+        assert_eq!(w.comments(i1).len(), 1);
+        assert_eq!(w.status(i3), Some(TaskStatus::Merged));
+        w.assert_scratch_gone();
     }
 
     #[test]
