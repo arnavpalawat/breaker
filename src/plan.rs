@@ -917,15 +917,77 @@ fn with_path(path: &Path, e: io::Error) -> Error {
     Error::Io(io::Error::new(e.kind(), format!("{}: {e}", path.display())))
 }
 
+fn not_regular(path: &Path) -> Error {
+    Error::parse(
+        path.display().to_string(),
+        "not a regular file (symlinks, devices and pipes are refused)",
+    )
+}
+
+/// Opens `path` for reading without following a final symlink and without blocking on a
+/// FIFO, so a swap between the `symlink_metadata` check and the open can't redirect it.
+fn open_no_follow(path: &Path) -> io::Result<fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    opts.open(path)
+}
+
+/// Reads a plan file. Only regular files are read (never through a symlink), and the read
+/// itself stops past `MAX_FILE_BYTES`, so a device or a growing file can't exhaust memory.
 fn read_file(path: &Path) -> Result<String> {
-    let meta = fs::metadata(path).map_err(|e| with_path(path, e))?;
-    if meta.len() > MAX_FILE_BYTES {
+    use std::io::Read;
+    let meta = fs::symlink_metadata(path).map_err(|e| with_path(path, e))?;
+    if !meta.file_type().is_file() {
+        return Err(not_regular(path));
+    }
+    let f = open_no_follow(path).map_err(|e| with_path(path, e))?;
+    if !f.metadata().map_err(|e| with_path(path, e))?.is_file() {
+        return Err(not_regular(path));
+    }
+    let mut buf = Vec::new();
+    f.take(MAX_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| with_path(path, e))?;
+    if buf.len() as u64 > MAX_FILE_BYTES {
         return Err(Error::parse(
             path.display().to_string(),
             format!("file is larger than {MAX_FILE_BYTES} bytes"),
         ));
     }
-    fs::read_to_string(path).map_err(|e| with_path(path, e))
+    String::from_utf8(buf).map_err(|_| {
+        with_path(
+            path,
+            io::Error::new(io::ErrorKind::InvalidData, "file is not valid UTF-8"),
+        )
+    })
+}
+
+/// `<repo_root>/.breaker/phases` if it is a real directory, `None` if it (or `.breaker`)
+/// doesn't exist or isn't a directory. A symlink at either level is an error: following it
+/// would make breaker read or write outside the repo.
+fn phases_root(repo_root: &Path) -> Result<Option<PathBuf>> {
+    let root = repo_root.join(PHASES_DIR);
+    let breaker_dir = root.parent().unwrap_or(repo_root);
+    for p in [breaker_dir, root.as_path()] {
+        match fs::symlink_metadata(p) {
+            Ok(m) if m.file_type().is_symlink() => {
+                return Err(Error::parse(
+                    p.display().to_string(),
+                    "is a symlink; breaker only reads a real directory here",
+                ))
+            }
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => return Ok(None),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(with_path(p, e)),
+        }
+    }
+    Ok(Some(root))
 }
 
 /// Entries of `dir` that are real directories (`want_dir`) or regular files. Symlinks are
@@ -963,10 +1025,9 @@ fn load_phase_dir(dir: &Path) -> Result<Phase> {
 /// Entries not named `PNN-slug` / `TNN-slug.md` are ignored; a matching phase directory
 /// without PHASE.md, or any malformed file, is an error naming the file.
 pub fn load(repo_root: &Path) -> Result<Vec<Phase>> {
-    let root = repo_root.join(PHASES_DIR);
-    if !root.is_dir() {
+    let Some(root) = phases_root(repo_root)? else {
         return Ok(Vec::new());
-    }
+    };
     let mut phases = Vec::new();
     for (name, path) in entries(&root, true)? {
         if let Some((n, _)) = parse_phase_dir_name(&name) {
@@ -977,30 +1038,70 @@ pub fn load(repo_root: &Path) -> Result<Vec<Phase>> {
     Ok(phases.into_iter().map(|(_, p)| p).collect())
 }
 
-/// One past the highest `<letter>NN-` entry (file or directory, any suffix) in `dir`.
-fn next_number(dir: &Path, letter: char, what: &str) -> Result<u8> {
+/// Highest `<letter>NN-` number among the entries (files or directories, any suffix) of
+/// `dir`; 0 when there are none.
+fn max_number(dir: &Path, letter: char) -> Result<u8> {
     let mut max = 0u8;
-    if dir.is_dir() {
-        for e in fs::read_dir(dir).map_err(|e| with_path(dir, e))? {
-            let e = e.map_err(|e| with_path(dir, e))?;
-            let name = e.file_name();
-            if let Some((n, _)) = name.to_str().and_then(|s| split_numbered(s, letter)) {
-                max = max.max(n);
-            }
+    for e in fs::read_dir(dir).map_err(|e| with_path(dir, e))? {
+        let e = e.map_err(|e| with_path(dir, e))?;
+        let name = e.file_name();
+        if let Some((n, _)) = name.to_str().and_then(|s| split_numbered(s, letter)) {
+            max = max.max(n);
         }
     }
-    if max >= 99 {
-        return Err(Error::Other(format!(
-            "no {what} numbers left in {} (99 is the maximum)",
-            dir.display()
-        )));
+    Ok(max)
+}
+
+/// A claim on one number in a directory: the marker file `.<letter>NN.reserve`, created
+/// exclusively and removed on drop.
+struct Reservation(PathBuf);
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
     }
-    Ok(max + 1)
+}
+
+/// Reserves the next number in `dir`: one past the highest existing entry, never reused,
+/// even when several breaker processes run at once. The marker is taken with `create_new`,
+/// then `dir` is scanned again; if another entry now has this number or a higher one, the
+/// marker is dropped and the next number is tried. The caller must create its entry before
+/// dropping the reservation, so a later reserver's rescan sees it. A marker left by a crash
+/// only makes that number get skipped.
+fn reserve_number(dir: &Path, letter: char, what: &str) -> Result<(u8, Reservation)> {
+    let mut floor = 1u8;
+    loop {
+        let n = (max_number(dir, letter)? + 1).max(floor);
+        if n > 99 {
+            return Err(Error::Other(format!(
+                "no {what} numbers left in {} (99 is the maximum)",
+                dir.display()
+            )));
+        }
+        let marker = dir.join(format!(".{letter}{n:02}.reserve"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&marker)
+        {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                floor = n + 1;
+                continue;
+            }
+            Err(e) => return Err(with_path(&marker, e)),
+        }
+        let held = Reservation(marker);
+        if max_number(dir, letter)? >= n {
+            floor = n + 1;
+            continue;
+        }
+        return Ok((n, held));
+    }
 }
 
 fn phase_dir(repo_root: &Path, id: PhaseId) -> Result<PathBuf> {
-    let root = repo_root.join(PHASES_DIR);
-    let found: Vec<PathBuf> = if root.is_dir() {
+    let found: Vec<PathBuf> = if let Some(root) = phases_root(repo_root)? {
         entries(&root, true)?
             .into_iter()
             .filter(|(n, _)| parse_phase_dir_name(n).is_some_and(|(x, _)| x == id.0))
@@ -1037,12 +1138,15 @@ pub fn new_phase(repo_root: &Path, title: &str, base_branch: &str) -> Result<Pha
     if base_branch.trim().is_empty() {
         return Err(Error::Usage("the base branch can't be empty".into()));
     }
-    let root = repo_root.join(PHASES_DIR);
-    fs::create_dir_all(&root).map_err(|e| with_path(&root, e))?;
-    let id = PhaseId(next_number(&root, 'P', "phase")?);
+    let wanted = repo_root.join(PHASES_DIR);
+    fs::create_dir_all(&wanted).map_err(|e| with_path(&wanted, e))?;
+    let root = phases_root(repo_root)?
+        .ok_or_else(|| Error::Other(format!("{} is not a directory", wanted.display())))?;
+    // Held until the directory exists, so a concurrent `phase new` can't take this number.
+    let (n, _reserved) = reserve_number(&root, 'P', "phase")?;
+    let id = PhaseId(n);
     let slug = slugify(&title);
     let dir = root.join(format!("{id}-{slug}"));
-    // create_dir (not _all): fails if a racing `phase new` took the same name.
     fs::create_dir(&dir).map_err(|e| with_path(&dir, e))?;
     let phase = Phase {
         doc: PhaseDoc {
@@ -1072,19 +1176,13 @@ pub fn new_phase(repo_root: &Path, title: &str, base_branch: &str) -> Result<Pha
 pub fn new_task(repo_root: &Path, phase: PhaseId, title: &str) -> Result<TaskDoc> {
     let title = clean_title(title)?;
     let dir = phase_dir(repo_root, phase)?;
-    let mut loaded = load_phase_dir(&dir)?;
-    let id = TaskId {
-        phase,
-        task: next_number(&dir, 'T', "task")?,
-    };
+    // Refuse to add to a phase whose files don't parse.
+    load_phase_dir(&dir)?;
+    // Held until the task file exists, so a concurrent `task new` can't take this number.
+    let (n, _reserved) = reserve_number(&dir, 'T', "task")?;
+    let id = TaskId { phase, task: n };
     let slug = slugify(&title);
-    let path = dir.join(format!("T{:02}-{slug}.md", id.task));
-    if path.exists() {
-        return Err(Error::Conflict(format!(
-            "{} already exists; run the command again",
-            path.display()
-        )));
-    }
+    let path = dir.join(format!("T{n:02}-{slug}.md"));
     let task = TaskDoc {
         id,
         slug,
@@ -1101,15 +1199,19 @@ pub fn new_task(repo_root: &Path, phase: PhaseId, title: &str) -> Result<TaskDoc
         extra: Vec::new(),
         path,
     };
-    save_task(&task)?;
-    loaded.tasks.push(task.clone());
-    save_phase(&loaded)?;
+    write_atomic_new(&task.path, &render_task(&task))?;
+    // Reload so the Tasks table includes every task file present now, ours included.
+    save_phase(&load_phase_dir(&dir)?)?;
     Ok(task)
 }
 
-/// Writes `contents` to `path` through a temp file in the same directory and a rename, so
-/// readers see the old file or the new one, never a partial write.
-fn write_atomic(path: &Path, contents: &str) -> Result<()> {
+/// Writes `contents` to a fresh temp file next to `path`, then `publish(tmp, path)`. The temp
+/// file is always removed afterwards (a rename has already moved it).
+fn write_via_temp(
+    path: &Path,
+    contents: &str,
+    publish: fn(&Path, &Path) -> io::Result<()>,
+) -> Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let dir = path
@@ -1127,13 +1229,22 @@ fn write_atomic(path: &Path, contents: &str) -> Result<()> {
             .open(&tmp)?;
         f.write_all(contents.as_bytes())?;
         f.sync_all()?;
-        fs::rename(&tmp, path)
+        publish(&tmp, path)
     })();
-    if let Err(e) = result {
-        let _ = fs::remove_file(&tmp);
-        return Err(with_path(path, e));
-    }
-    Ok(())
+    let _ = fs::remove_file(&tmp);
+    result.map_err(|e| with_path(path, e))
+}
+
+/// Writes `contents` to `path` through a temp file in the same directory and a rename, so
+/// readers see the old file or the new one, never a partial write.
+fn write_atomic(path: &Path, contents: &str) -> Result<()> {
+    write_via_temp(path, contents, |tmp, path| fs::rename(tmp, path))
+}
+
+/// Like `write_atomic`, but for a file that must not exist yet: the temp file is published
+/// with a hard link, which fails (AlreadyExists) instead of replacing an existing file.
+fn write_atomic_new(path: &Path, contents: &str) -> Result<()> {
+    write_via_temp(path, contents, |tmp, path| fs::hard_link(tmp, path))
 }
 
 /// Writes a task file (atomic: temp file + rename).
@@ -2205,6 +2316,175 @@ milestone: 3\ndepends_on: [P01]\n---\n\n## Goal\n\nShip the feature.\n\n## Scope
         let phases = load(d.path()).unwrap();
         assert_eq!(phases.len(), 1);
         assert!(phases[0].tasks.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_phase_md_is_refused_without_reading_it() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join(".breaker/phases/P01-a");
+        fs::create_dir_all(&dir).unwrap();
+        let outside = d.path().join("outside");
+        fs::write(&outside, "---\nSECRET_TOKEN_abc: 1\n---\n").unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("PHASE.md")).unwrap();
+        let e = load(d.path()).unwrap_err().to_string();
+        assert!(e.contains("PHASE.md") && e.contains("regular file"), "{e}");
+        assert!(!e.contains("SECRET"), "{e}");
+        assert!(new_task(d.path(), PhaseId(1), "x").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_and_device_targets_fail_fast() {
+        use std::os::unix::ffi::OsStrExt;
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join(".breaker/phases/P01-a");
+        fs::create_dir_all(&dir).unwrap();
+        let fifo = d.path().join("fifo");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        // A FIFO named PHASE.md directly, and a link to one: both refused, neither blocks.
+        std::os::unix::fs::symlink(&fifo, dir.join("PHASE.md")).unwrap();
+        assert!(load(d.path()).is_err());
+        fs::remove_file(dir.join("PHASE.md")).unwrap();
+        fs::rename(&fifo, dir.join("PHASE.md")).unwrap();
+        let e = load(d.path()).unwrap_err().to_string();
+        assert!(e.contains("regular file"), "{e}");
+        // Devices report size 0; they are refused by type, not by the size cap.
+        let e = read_file(Path::new("/dev/zero")).unwrap_err().to_string();
+        assert!(e.contains("regular file"), "{e}");
+        fs::remove_file(dir.join("PHASE.md")).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", dir.join("PHASE.md")).unwrap();
+        assert!(load(d.path()).is_err());
+    }
+
+    #[test]
+    fn read_caps_the_bytes_actually_read() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("big.md");
+        fs::write(&p, vec![b'a'; MAX_FILE_BYTES as usize + 1]).unwrap();
+        let e = read_file(&p).unwrap_err().to_string();
+        assert!(e.contains("larger than"), "{e}");
+        fs::write(&p, vec![b'a'; MAX_FILE_BYTES as usize]).unwrap();
+        assert_eq!(read_file(&p).unwrap().len(), MAX_FILE_BYTES as usize);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_phases_root_is_refused() {
+        let outside = tempfile::tempdir().unwrap();
+        let real = outside.path().join("phases");
+        fs::create_dir_all(real.join("P01-a")).unwrap();
+        fs::write(real.join("P01-a/PHASE.md"), "---\nphase: P01\n---\n").unwrap();
+
+        // `.breaker/phases` is a link.
+        let d = tempfile::tempdir().unwrap();
+        fs::create_dir(d.path().join(".breaker")).unwrap();
+        std::os::unix::fs::symlink(&real, d.path().join(PHASES_DIR)).unwrap();
+        let e = load(d.path()).unwrap_err().to_string();
+        assert!(e.contains("symlink"), "{e}");
+        assert!(new_phase(d.path(), "x", "main").is_err());
+        assert!(new_task(d.path(), PhaseId(1), "x").is_err());
+
+        // `.breaker` itself is a link.
+        let d = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), d.path().join(".breaker")).unwrap();
+        assert!(load(d.path()).is_err());
+        assert!(new_phase(d.path(), "x", "main").is_err());
+        // Nothing was created through the links.
+        assert_eq!(fs::read_dir(&real).unwrap().count(), 1);
+
+        // A plain file where the directory should be: no phases, as before.
+        let d = tempfile::tempdir().unwrap();
+        fs::create_dir(d.path().join(".breaker")).unwrap();
+        fs::write(d.path().join(PHASES_DIR), "x").unwrap();
+        assert_eq!(load(d.path()).unwrap(), vec![]);
+    }
+
+    fn no_markers_left(dir: &Path) {
+        let left: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with('.'))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[test]
+    fn concurrent_new_phase_never_shares_a_number() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().to_path_buf();
+        let handles: Vec<_> = (0..20)
+            .map(|i| {
+                let root = root.clone();
+                std::thread::spawn(move || new_phase(&root, &format!("Phase {i}"), "main"))
+            })
+            .collect();
+        let mut ids: Vec<u8> = handles
+            .into_iter()
+            .map(|h| h.join().unwrap().unwrap().doc.id.0)
+            .collect();
+        // Unique; a lost race may skip a number (gaps are allowed, reuse is not).
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), 20, "{ids:?}");
+        assert_eq!(load(&root).unwrap().len(), 20);
+        no_markers_left(&root.join(PHASES_DIR));
+    }
+
+    #[test]
+    fn concurrent_new_task_never_shares_a_number_or_overwrites() {
+        for same_title in [false, true] {
+            let d = tempfile::tempdir().unwrap();
+            let root = d.path().to_path_buf();
+            new_phase(&root, "A", "main").unwrap();
+            let handles: Vec<_> = (0..20)
+                .map(|i| {
+                    let root = root.clone();
+                    let title = if same_title {
+                        "Same".to_string()
+                    } else {
+                        format!("Task {i}")
+                    };
+                    std::thread::spawn(move || new_task(&root, PhaseId(1), &title))
+                })
+                .collect();
+            let mut ids: Vec<u8> = handles
+                .into_iter()
+                .map(|h| h.join().unwrap().unwrap().id.task)
+                .collect();
+            ids.sort();
+            ids.dedup();
+            assert_eq!(ids.len(), 20, "{ids:?}");
+            let phases = load(&root).unwrap();
+            assert_eq!(phases[0].tasks.len(), 20, "same_title={same_title}");
+            assert!(!lint(&phases).iter().any(|i| i.rule == "id-duplicate"));
+            no_markers_left(&root.join(".breaker/phases/P01-a"));
+        }
+    }
+
+    #[test]
+    fn stale_reservation_marker_is_skipped_not_reused() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        new_phase(root, "A", "main").unwrap();
+        let dir = root.join(".breaker/phases/P01-a");
+        assert_eq!(new_task(root, PhaseId(1), "one").unwrap().id.task, 1);
+        fs::write(dir.join(".T02.reserve"), "").unwrap();
+        assert_eq!(new_task(root, PhaseId(1), "two").unwrap().id.task, 3);
+        assert_eq!(new_task(root, PhaseId(1), "three").unwrap().id.task, 4);
+        assert!(dir.join(".T02.reserve").exists());
+    }
+
+    #[test]
+    fn write_atomic_new_never_clobbers() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("T01-a.md");
+        write_atomic_new(&p, "first").unwrap();
+        assert!(write_atomic_new(&p, "second").is_err());
+        assert_eq!(fs::read_to_string(&p).unwrap(), "first");
+        assert_eq!(fs::read_dir(d.path()).unwrap().count(), 1);
     }
 
     #[test]
