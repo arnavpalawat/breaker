@@ -91,6 +91,12 @@ mod unix {
                 }
                 None => Command::new(&self.launcher),
             };
+            self.base_env(&mut c);
+            c
+        }
+
+        /// A clean environment: no user HOME, cache in the temp dir, releases from file://.
+        fn base_env(&self, c: &mut Command) {
             c.env_clear()
                 .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin")
                 .env("HOME", self.root.join("home"))
@@ -99,7 +105,6 @@ mod unix {
                     "BREAKER_DOWNLOAD_BASE",
                     format!("file://{}", self.release.display()),
                 );
-            c
         }
 
         fn run(&self, c: &mut Command, args: &[&str], stdin: &str) -> Output {
@@ -325,5 +330,106 @@ mod unix {
         let out = env.run(&mut c, &["ok"], "");
         assert!(out.status.success(), "{}", text(&out.stderr));
         assert_eq!(text(&out.stdout), "fake breaker\n[ok]\n");
+    }
+
+    // ---- install.sh (same release layout, plus checksums.txt) ----
+
+    const INSTALL: &str = include_str!("../install.sh");
+
+    impl Env {
+        fn publish_checksums(&self) {
+            let sums = fs::read_to_string(self.checksums()).unwrap();
+            fs::write(self.release.join(format!("v{VERSION}/checksums.txt")), sums).unwrap();
+        }
+
+        /// Runs install.sh the way `curl ... | sh` does: the script on stdin.
+        fn install(&self, extra: &[(&str, &str)]) -> Output {
+            let mut c = Command::new("/bin/sh");
+            c.arg("-s");
+            self.base_env(&mut c);
+            c.env("BREAKER_PREFIX", self.prefix());
+            for (k, v) in extra {
+                c.env(k, v);
+            }
+            self.run(&mut c, &[], INSTALL)
+        }
+
+        fn prefix(&self) -> PathBuf {
+            self.root.join("prefix/bin")
+        }
+    }
+
+    #[test]
+    fn install_verifies_and_installs_only_the_binary() {
+        let env = setup();
+        env.publish_checksums();
+        let out = env.install(&[("BREAKER_VERSION", "v0.1.0")]);
+        let se = text(&out.stderr);
+        assert!(out.status.success(), "{se}");
+        let dest = env.prefix().join("breaker");
+        assert_eq!(fs::read_to_string(&dest).unwrap(), FAKE_BIN);
+        assert_eq!(
+            fs::metadata(&dest).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert!(se.contains("not on your PATH"), "{se}");
+        assert!(se.contains("export PATH="), "{se}");
+        let names: Vec<_> = fs::read_dir(env.prefix())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("breaker")]);
+        assert!(!env.root.join("home").exists(), "HOME must be untouched");
+        let run = Command::new(&dest).arg("hi").output().unwrap();
+        assert_eq!(text(&run.stdout), "fake breaker\n[hi]\n");
+
+        // Already on PATH: no hint.
+        let path = format!("{}:/usr/bin:/bin", env.prefix().display());
+        let out = env.install(&[("BREAKER_VERSION", "0.1.0"), ("PATH", &path)]);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        assert!(!text(&out.stderr).contains("not on your PATH"));
+    }
+
+    #[test]
+    fn install_refuses_bad_downloads() {
+        // Tampered binary.
+        let env = setup();
+        env.publish_checksums();
+        for t in TARGETS {
+            let p = env.release.join(format!("v{VERSION}")).join(asset_name(t));
+            fs::write(&p, "#!/bin/sh\necho pwned\n").unwrap();
+        }
+        let out = env.install(&[("BREAKER_VERSION", VERSION)]);
+        assert!(!out.status.success());
+        assert!(text(&out.stderr).contains("checksum mismatch"));
+        assert!(!env.prefix().join("breaker").exists());
+
+        // checksums.txt for another version.
+        let env = setup();
+        let sums = fs::read_to_string(env.checksums()).unwrap();
+        fs::write(
+            env.release.join(format!("v{VERSION}/checksums.txt")),
+            sums.replace("version 0.1.0", "version 9.9.9"),
+        )
+        .unwrap();
+        let out = env.install(&[("BREAKER_VERSION", VERSION)]);
+        assert!(!out.status.success());
+        assert!(text(&out.stderr).contains("not for v0.1.0"));
+        assert!(!env.prefix().exists());
+
+        // Missing release, hostile version, and no version with a custom base.
+        let env = setup();
+        for (version, needle) in [
+            ("1.2.3", "cannot download checksums"),
+            ("../../x", "invalid version"),
+            ("1.0;rm -rf /", "invalid version"),
+            ("", "set BREAKER_VERSION"),
+        ] {
+            let out = env.install(&[("BREAKER_VERSION", version)]);
+            assert!(!out.status.success(), "{version}");
+            let se = text(&out.stderr);
+            assert!(se.contains(needle), "{version}: {se}");
+            assert!(!env.prefix().exists());
+        }
     }
 }
