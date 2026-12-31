@@ -778,7 +778,14 @@ impl Guard<'_> {
         if dry_run {
             return None;
         }
-        if all {
+        // `:` / `+:` is git's "matching" refspec: it pushes every branch that
+        // exists on both sides, base included, so it is treated like `--all`.
+        let matching = positional
+            .get(1..)
+            .unwrap_or(&[])
+            .iter()
+            .any(|s| *s == ":" || *s == "+:");
+        if all || matching {
             return Some(format!(
                 "Agents don't push every branch at once (that includes {} and the phase \
                  branches). Run `breaker ready` to push your task branch; a person lands it \
@@ -2064,6 +2071,32 @@ mod tests {
             reason.contains("--force-with-lease") && reason.contains("task/P02-T03"),
             "{reason}"
         );
+    }
+
+    /// Regression: `:` / `+:` is git's "push all matching branches" refspec,
+    /// which updates the base branch too; it used to slip through because its
+    /// destination is empty.
+    #[test]
+    fn bash_guard_denies_matching_refspec() {
+        let fx = Fx::new();
+        let mine = fx.worktree("P02-T03", "task/P02-T03");
+        fx.start(ME, &mine);
+        for cmd in [
+            "git push origin :",
+            "git push origin +:",
+            "git push origin task/P02-T03 :",
+            "git push --force-with-lease origin +:",
+            "git push origin -- :",
+        ] {
+            let reason =
+                denied(&fx.bash(ME, &mine, cmd)).unwrap_or_else(|| panic!("should deny: {cmd}"));
+            assert!(reason.contains("breaker ready"), "{cmd}: {reason}");
+        }
+        // Deleting a branch (`:dst`) is still judged by its destination.
+        assert_eq!(fx.bash(ME, &mine, "git push origin :task/P02-T03"), "");
+        assert!(denied(&fx.bash(ME, &mine, "git push origin :main")).is_some());
+        // A dry run still pushes nothing.
+        assert_eq!(fx.bash(ME, &mine, "git push --dry-run origin :"), "");
     }
 
     #[test]
