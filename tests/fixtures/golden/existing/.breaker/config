@@ -1,0 +1,7 @@
+# breaker settings (committed; shared by everyone who clones)
+base_branch = main
+# Run between landings by `breaker merge`; leave empty for no gate.
+test_command = 
+claim_expiry_hours = 4
+worktree_dir = .claude/worktrees
+github_host = github.com

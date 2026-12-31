@@ -1,0 +1,12 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          { "type": "command", "command": "echo user-hook" },
+          { "type": "command", "command": "sh -c 'b=\"$CLAUDE_PROJECT_DIR/.breaker/bin/breaker\"; [ -x \"$b\" ] && exec \"$b\" hook session-start; exit 0'", "timeout": 30 }
+        ]
+      }
+    ]
+  }
+}
