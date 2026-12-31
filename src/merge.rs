@@ -1343,6 +1343,119 @@ mod tests {
         assert_eq!(h.len(), 1);
     }
 
+    /// The seam with workflow: a phase planned, claimed and readied through the real
+    /// commands lands and merges with no hand-made fixtures.
+    #[test]
+    fn real_workflow_tasks_land_and_the_phase_merges() {
+        use crate::plan::{self, Size};
+        use crate::workflow::{claim, phase_new, plan_publish, ready, task_new, SETTLE_ENV};
+        std::env::set_var(SETTLE_ENV, "0");
+
+        let sb = Sandbox::new();
+        let origin = sb.origin();
+        let forge = Arc::new(FakeForge::new("arnav"));
+        let ctx_at = |root: &Path, cwd: &Path, agent: &str| {
+            let git = Git::new(cwd);
+            Ctx {
+                repo_root: root.to_path_buf(),
+                store: Store::open(&git.common_dir().unwrap()).unwrap(),
+                git,
+                forge: Box::new(Shared(forge.clone())),
+                config: Config::default(),
+                agent: agent.parse().unwrap(),
+            }
+        };
+        let planner_git = sb.clone(&origin, "planner");
+        let planner = ctx_at(&planner_git.cwd, &planner_git.cwd, "arnav/planner");
+        let phase = phase_new(&planner, "Auth").unwrap();
+        for title in ["Login", "Logout"] {
+            task_new(&planner, phase, title).unwrap();
+        }
+        let mut phases = plan::load(&planner.repo_root).unwrap();
+        let p = phases.iter_mut().find(|p| p.doc.id == phase).unwrap();
+        p.doc.goal = "Deliver auth.".into();
+        p.doc.exit_criteria = vec!["tests pass".into()];
+        for (doc, area) in p.tasks.iter_mut().zip(["src/login", "src/logout"]) {
+            doc.goal = format!("Build {}.", doc.title);
+            doc.acceptance = vec![format!("`cargo test {}` passes", doc.slug)];
+            doc.areas = vec![area.to_string()];
+            doc.size = Size::S;
+            plan::save_task(doc).unwrap();
+        }
+        plan::save_phase(p).unwrap();
+        plan_publish(&planner, phase).unwrap();
+        let branch = p.doc.branch.clone();
+
+        let agent_git = sb.clone(&origin, "agent");
+        let agent = ctx_at(&agent_git.cwd, &agent_git.cwd, "arnav/agent-1");
+        let mut issues = vec![];
+        for (n, file) in [(1u8, "src/login/a.rs"), (2, "src/logout/b.rs")] {
+            let id = TaskId { phase, task: n };
+            let c = claim(&agent, id).unwrap();
+            issues.push(c.issue);
+            let path = c.worktree.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "fn x() {}\n").unwrap();
+            run(&c.worktree, &["add", "."]);
+            run(&c.worktree, &["commit", "-q", "-m", "wip"]);
+            run(
+                &c.worktree,
+                &["commit", "-q", "--allow-empty", "-m", "wip 2"],
+            );
+            let wt = ctx_at(&agent.repo_root, &c.worktree, "arnav/agent-1");
+            let phases = plan::load(&c.worktree).unwrap();
+            let mut doc = plan::find_task(&phases, id).unwrap().clone();
+            doc.outcome = "Built it and ran the tests.".into();
+            plan::save_task(&doc).unwrap();
+            assert_eq!(ready(&wt).unwrap(), id);
+        }
+
+        let merger_git = sb.clone(&origin, "merger");
+        let merger = ctx_at(&merger_git.cwd, &merger_git.cwd, "arnav/merger");
+        let before = Git::new(&origin).rev_parse(&branch).unwrap();
+        let r = merge_ready(&merger, false).unwrap();
+        assert_eq!(
+            r.landed,
+            vec![TaskId { phase, task: 1 }, TaskId { phase, task: 2 }]
+        );
+        assert!(r.blocked.is_empty(), "{:?}", r.blocked);
+        let o = Git::new(&origin);
+        let log = o
+            .run(&[
+                "log",
+                "--reverse",
+                "--format=%s",
+                &format!("{before}..{branch}"),
+            ])
+            .unwrap();
+        assert_eq!(log.lines().count(), 2, "{log}");
+        assert!(log.lines().next().unwrap().contains("(P01-T01, #"), "{log}");
+        for i in &issues {
+            let issue = forge.get_issue(*i).unwrap();
+            assert_eq!(
+                TaskStatus::from_labels(&issue.labels),
+                Some(TaskStatus::Merged)
+            );
+            assert_eq!(issue.state, IssueState::Closed);
+        }
+
+        let r = merge_phase(&merger, phase, false).unwrap();
+        assert_eq!(r.pushed, vec!["main".to_string()]);
+        assert_eq!(
+            o.run(&["log", "-1", "--format=%s", "main"]).unwrap(),
+            format!("Merge branch '{branch}'")
+        );
+        let tracking = forge
+            .list_issues(LABEL_PHASE)
+            .unwrap()
+            .into_iter()
+            .find(|i| parse_issue_title(&i.title) == Some(IssueKey::Phase(phase)))
+            .unwrap();
+        assert_eq!(tracking.state, IssueState::Closed);
+        let m = tracking.milestone.unwrap();
+        assert!(forge.milestones().iter().any(|x| x.0 == m && !x.2));
+    }
+
     #[test]
     fn status_labels_are_replaced_and_others_kept() {
         let labels: Vec<String> = ["breaker", "breaker:ready", "breaker:claimed", "bug"]
