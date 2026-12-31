@@ -5,9 +5,11 @@ or a collaborator's, Claude Code or Codex, plans, claims, builds and hands off w
 GitHub Issues and a fixed file and branch structure. A collaborator needs only the clone:
 no SDKs, no packages, no `gh`, and nobody else's config.
 
-> **Status: design stage.** Nothing below is implemented yet; this README describes the
-> interface being built. The working design notes are in [docs/PLAN.md](docs/PLAN.md) (draft v1;
-> where it differs from this README, this README is current).
+> **Status: alpha, not released yet.** Every command below is implemented and tested locally
+> (about 250 unit tests plus integration suites; see [docs/TESTING.md](docs/TESTING.md)), but
+> no release has been published and nothing has run against live GitHub yet, so build it from
+> source for now (see [Development](#development)). Design notes are in
+> [docs/PLAN.md](docs/PLAN.md); where it differs from this README, this README is current.
 
 ```
 main
@@ -22,7 +24,8 @@ main
 ## Quick start
 
 ```sh
-# Once per machine (only for the person setting a repo up); installs the breaker binary:
+# Once per machine (only for the person setting a repo up); installs the breaker binary.
+# Works once the first release (v0.1.0) is published; until then, see Development below.
 curl -fsSL https://raw.githubusercontent.com/arnavpalawat/breaker/main/install.sh | sh
 
 # In any git repo:
@@ -108,7 +111,14 @@ phase closes its tracking issue and milestone.
 | `breaker status` | Phases, tasks, owners and what is ready to merge. |
 | `breaker merge [PNN] [--dry-run]` | Land ready tasks, or merge a phase into `main`. |
 | `breaker doctor` | Check the setup, including which GitHub access mode is in use, and print fixes. |
-| `breaker uninstall` | Remove everything breaker added. |
+| `breaker uninstall [--dry-run]` | Remove everything breaker added. Keeps your phases and config. |
+| `breaker plan publish PNN` | Lint a phase, create its task issues in order, commit and push the plan. |
+| `breaker lint` | Check every phase and task file against `.breaker/STRUCTURE.md`. |
+| `breaker sync` | Refresh the local snapshot from GitHub and post queued comments. |
+| `breaker join [--git-hooks]` | Prime a clone's local state; `--git-hooks` adds commit and push checks (recommended for Codex). |
+| `breaker help [<command>]` | Help for breaker or one command. |
+
+Exit codes: `0` success, `1` error, `2` usage error, `3` lost a claim race or blocked by a rule.
 
 Every command is non-interactive. Nothing ever waits on a prompt, so agents, scripts and CI
 can run all of them.
@@ -217,7 +227,8 @@ Hooks run on every tool call, a few hundred times per agent per session. Measure
 | POSIX `sh` hook calling `git` and `awk` | ~29 ms |
 | Calling GitHub via `gh` | ~308 ms |
 
-The binary is about 2–3 MB, size-optimized and stripped. HTTPS (`rustls`) and JSON are built in,
+The release binary is 1.86 MB on macOS arm64 (size-optimized and stripped). Called through the
+repo's launcher, a complete hook run measures about 8.6 ms, including starting the shell. HTTPS (`rustls`) and JSON are built in,
 and it has no runtime to start. Hooks read only local files; a short background sync talks to GitHub.
 
 **How it ships without bloating repos.** A repo carries only `.breaker/bin/breaker`, a ~2 KB
@@ -226,7 +237,7 @@ launcher script, and `.breaker/bin/checksums`:
    release (macOS arm64/x86_64, Linux arm64/x86_64 statically linked, Windows x86_64).
 2. It checks the binary's SHA-256 against the committed `checksums` and refuses to run it if
    they differ.
-3. It caches the binary in `~/.cache/breaker/<version>/`, so every later run is local.
+3. It caches the binary in `~/.cache/breaker/<version>/<sha256>/`, so every later run is local.
 
 A download can only ever be the exact build the repo's own commit approved. Upgrading is a
 commit that changes the pinned version and checksums.
@@ -241,6 +252,19 @@ commit that changes the pinned version and checksums.
   the sources above, and posts that look like keys or tokens are refused.
 - **No unattended merges or force pushes:** agents never merge or force-push; merging is a
   person running `breaker merge`.
+
+## Development
+
+```sh
+git clone https://github.com/arnavpalawat/breaker && cd breaker
+cargo build --release          # target/release/breaker; Rust 1.89 or newer
+cargo test                     # never touches the network or your home directory
+cargo clippy --all-targets -- -D warnings
+```
+
+To try an unreleased build in a repo, run `target/release/breaker` there. The scaffold falls
+back to a dev launcher that runs `$BREAKER_BIN` or a `breaker` on your `PATH`. Contributor rules
+are in [AGENTS.md](AGENTS.md), and the test suite is described in [docs/TESTING.md](docs/TESTING.md).
 
 ## License
 
