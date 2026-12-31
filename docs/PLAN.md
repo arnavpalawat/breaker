@@ -23,6 +23,8 @@
   carries a ~2 KB launcher plus committed checksums. The binary is fetched per version and
   verified against those checksums.
 - 2026-12-31: Codex is supported through `AGENTS.md`, with opt-in git hooks as enforcement.
+- 2026-12-31: Added `libc` (unix only, already a transitive dependency) for `kill(pid, 0)` liveness
+  checks, and serde_json `preserve_order` so merging `.claude/settings.json` keeps the user's key order.
 
 ## Architecture
 
@@ -71,8 +73,8 @@ little as possible and say so in your report.
 
 1. **Stay in your own files.** Edit only the files your row names. `lib.rs`, `Cargo.toml` and the
    foundation files are frozen. If you need a change there, put it in your report instead.
-2. **No new dependencies.** The fixed set is `ureq`, `serde`, `serde_json` and `lexopt`, plus
-   `tempfile` for tests. The binary budget is about 3 MB.
+2. **No new dependencies.** The fixed set is `ureq`, `serde`, `serde_json` (preserve_order), `lexopt` and
+   `libc` (unix), plus `tempfile` for tests. The binary budget is about 3 MB.
 3. **Tests come with the code.** Write unit tests in the same file (`#[cfg(test)]`). Use
    `FakeForge`, `git::testing::Sandbox` and `BREAKER_NOW` for time. Tests never use the network,
    the real GitHub or the user's home directory.
@@ -97,5 +99,5 @@ little as possible and say so in your report.
 
 ## Dependencies
 
-`ureq` 2 (rustls, json) · `serde` · `serde_json` · `lexopt`. Dev: `tempfile`. Any addition needs
+`ureq` 2 (rustls, json) · `serde` · `serde_json` (preserve_order) · `lexopt` · `libc` (unix). Dev: `tempfile`. Any addition needs
 a dated decision above.
