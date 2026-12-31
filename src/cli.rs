@@ -1556,7 +1556,9 @@ fn github_checks(
         ),
     }
     let gh = GitHub::new(slug, &config.github_host, cred);
-    match gh.list_issues(LABEL_BREAKER) {
+    let reachable = gh.list_issues(LABEL_BREAKER);
+    let ok = reachable.is_ok();
+    match reachable {
         Ok(issues) => v.push(check(
             Level::Ok,
             "github",
@@ -1574,7 +1576,8 @@ fn github_checks(
             v.push(check(Level::Fail, "github", e.to_string()).fix(fix));
         }
     }
-    if let Some(s) = src {
+    // A login failure only means a rejected token when the API itself answered.
+    if let (Some(s), true) = (src, ok) {
         match gh.login() {
             Some(l) => v.push(check(Level::Ok, "account", format!("signed in as {l}"))),
             None => v.push(
