@@ -250,7 +250,8 @@ commit that changes the pinned version and checksums.
   committed in the repo. Nothing unpinned ever runs, and upgrades happen only by commit.
 - **Tokens:** breaker never stores, logs or posts a token. It reads one for each request from
   the sources above, and posts that look like keys or tokens are refused.
-- **No unattended merges or force pushes:** agents never merge or force-push; merging is a
+- **No unattended merges, no shared force pushes:** agents never merge, and the only force push
+  is `breaker ready` re-pushing the agent's own `task/*` branch with `--force-with-lease`. Merging is a
   person running `breaker merge`.
 
 ## Development
