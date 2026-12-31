@@ -915,9 +915,16 @@ fn create_worktree(
     let root = root_git(ctx);
     let _lock = ctx.store.lock("worktree")?;
 
+    let on_origin = heads.iter().any(|(b, _)| *b == branch);
     if dir.join(".git").exists() {
-        let on = Git::new(&dir).current_branch().ok().flatten();
+        let wt = Git::new(&dir);
+        let on = wt.current_branch().ok().flatten();
         if on.as_deref() == Some(branch.as_str()) {
+            if on_origin {
+                // Handed back to us: continue from what the last holder pushed.
+                fetch(&root, &branch)?;
+                catch_up_worktree(&wt, &branch)?;
+            }
             return Ok(dir);
         }
         return Err(Error::Conflict(format!(
@@ -938,16 +945,19 @@ fn create_worktree(
     let _ = root.run(&["worktree", "prune"]);
 
     let local = format!("refs/heads/{branch}");
-    let on_origin = heads.iter().any(|(b, _)| *b == branch);
     if on_origin {
         // A handoff: continue from the branch the previous holder pushed.
         fetch(&root, &branch)?;
     }
     let dir_s = dir.to_string_lossy().into_owned();
     if root.rev_parse(&local).is_some() {
-        if on_origin && root.ok(&["merge-base", "--is-ancestor", &local, &remote_ref(&branch)]) {
-            // Our old copy is behind what was handed off: move it forward.
-            root.run(&["branch", "--force", &branch, &remote_ref(&branch)])?;
+        let remote = remote_ref(&branch);
+        if on_origin && !root.ok(&["merge-base", "--is-ancestor", &remote, &local]) {
+            // Our old copy is behind or has diverged from what was handed off. Origin
+            // wins: otherwise `ready` would force our stale copy over the handed-off
+            // commits. A diverged tip is kept under refs/breaker/stale/.
+            stash_stale_tip(&root, &branch, &local, &remote)?;
+            root.run(&["branch", "--force", &branch, &remote])?;
         }
         root.run(&["worktree", "add", "--quiet", &dir_s, &branch])?;
     } else {
@@ -968,6 +978,45 @@ fn create_worktree(
         ])?;
     }
     Ok(dir)
+}
+
+/// Brings an existing task worktree up to origin's copy of its branch (just fetched).
+/// Nothing to do when origin's tip is already in our history (we're level or ahead).
+/// Behind: fast-forward. Diverged: origin's handed-off work wins, our old tip is kept
+/// under refs/breaker/stale/. Local uncommitted changes are never thrown away.
+fn catch_up_worktree(wt: &Git, branch: &str) -> Result<()> {
+    let remote = remote_ref(branch);
+    if wt.ok(&["merge-base", "--is-ancestor", &remote, "HEAD"]) {
+        return Ok(());
+    }
+    if !wt.is_clean()? {
+        return Err(Error::Conflict(format!(
+            "{branch} was handed back with new commits, but this worktree has uncommitted \
+             changes; commit or discard them, then claim again"
+        )));
+    }
+    if wt.ok(&["merge-base", "--is-ancestor", "HEAD", &remote]) {
+        wt.run(&["merge", "--quiet", "--ff-only", &remote])?;
+    } else {
+        stash_stale_tip(wt, branch, "HEAD", &remote)?;
+        wt.run(&["reset", "--quiet", "--hard", &remote])?;
+    }
+    Ok(())
+}
+
+/// Records `rev` under `refs/breaker/stale/<branch>` when it holds commits that `remote`
+/// lacks, so replacing the branch with origin's copy loses nothing for good.
+fn stash_stale_tip(git: &Git, branch: &str, rev: &str, remote: &str) -> Result<()> {
+    if git.ok(&["merge-base", "--is-ancestor", rev, remote]) {
+        return Ok(());
+    }
+    let sha = git.run(&["rev-parse", rev])?;
+    git.run(&[
+        "update-ref",
+        &format!("refs/breaker/stale/{branch}"),
+        sha.trim(),
+    ])?;
+    Ok(())
 }
 
 // MARK: Finishing (agents)
@@ -2016,6 +2065,136 @@ mod tests {
         assert_eq!(next(&b).unwrap().task, c.task);
         // A can no longer release B's task.
         assert!(matches!(release(&wt), Err(Error::Conflict(_))));
+    }
+
+    /// src/token.rs as origin's task branch has it (after `ready` squashed it).
+    fn origin_token(w: &World) -> String {
+        w.origin_git()
+            .run(&["show", "refs/heads/task/P01-T01:src/token.rs"])
+            .unwrap()
+    }
+
+    fn head(wt: &Path) -> String {
+        Git::new(wt)
+            .run(&["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string()
+    }
+
+    #[test]
+    fn reclaim_with_a_diverged_local_branch_continues_the_handoff() {
+        // Regression: a stale local task branch must not be force-pushed over origin's.
+        let w = World::new();
+        let planner = w.clone_ctx("planner", "arnav/planner");
+        plan_phase(&planner, "Auth", &[("Token model", &[], "src/token.rs")]);
+        let a = w.clone_ctx("a", "arnav/a");
+        let ca = claim(&a, tid("P01-T01")).unwrap();
+        let wta = w.in_worktree(&a, &ca, false);
+        work(&ca.worktree, "src/token.rs", "a local\n", "a local");
+        let a_stale = head(&ca.worktree);
+        release(&wta).unwrap();
+        run(
+            &a.repo_root,
+            &[
+                "worktree",
+                "remove",
+                "--force",
+                &ca.worktree.to_string_lossy(),
+            ],
+        );
+
+        let b = w.clone_ctx("b", "arnav/b");
+        let cb = claim(&b, ca.task).unwrap();
+        let wtb = w.in_worktree(&b, &cb, false);
+        work(&cb.worktree, "src/token.rs", "b work\n", "b work");
+        handoff(&wtb, None, "").unwrap();
+
+        let ca2 = claim(&a, ca.task).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(ca2.worktree.join("src/token.rs")).unwrap(),
+            "b work\n"
+        );
+        let stale = a.git.rev_parse("refs/breaker/stale/task/P01-T01");
+        assert_eq!(stale.as_deref(), Some(a_stale.as_str()), "old tip kept");
+        let wta2 = w.in_worktree(&a, &ca2, false);
+        set_outcome(&ca2.worktree, ca2.task, "Token type.");
+        ready(&wta2).unwrap();
+        assert_eq!(
+            origin_token(&w).trim(),
+            "b work",
+            "B's handed-off work survives"
+        );
+    }
+
+    #[test]
+    fn handback_to_an_existing_worktree_picks_up_the_handoff() {
+        // Regression: a kept worktree must catch up with origin's task branch on reclaim.
+        let w = World::new();
+        let planner = w.clone_ctx("planner", "arnav/planner");
+        plan_phase(&planner, "Auth", &[("Token model", &[], "src/token.rs")]);
+        let a = w.clone_ctx("a", "arnav/a");
+        let ca = claim(&a, tid("P01-T01")).unwrap();
+        let wta = w.in_worktree(&a, &ca, false);
+        work(&ca.worktree, "src/token.rs", "a work\n", "a work");
+        handoff(&wta, None, "").unwrap();
+
+        let b = w.clone_ctx("b", "arnav/b");
+        let cb = claim(&b, ca.task).unwrap();
+        let wtb = w.in_worktree(&b, &cb, false);
+        work(&cb.worktree, "src/token.rs", "b work\n", "b work");
+        let b_sha = head(&cb.worktree);
+        handoff(&wtb, None, "").unwrap();
+
+        let ca2 = claim(&a, ca.task).unwrap();
+        assert_eq!(ca2.worktree, ca.worktree, "the kept worktree is reused");
+        assert_eq!(head(&ca2.worktree), b_sha, "fast-forwarded");
+        set_outcome(&ca2.worktree, ca2.task, "Token type.");
+        ready(&wta).unwrap();
+        assert_eq!(origin_token(&w).trim(), "b work");
+    }
+
+    #[test]
+    fn handback_to_a_diverged_worktree_keeps_dirty_changes_and_resets_clean_ones() {
+        let w = World::new();
+        let planner = w.clone_ctx("planner", "arnav/planner");
+        plan_phase(&planner, "Auth", &[("Token model", &[], "src/token.rs")]);
+        let a = w.clone_ctx("a", "arnav/a");
+        let ca = claim(&a, tid("P01-T01")).unwrap();
+        let wta = w.in_worktree(&a, &ca, false);
+        work(&ca.worktree, "src/token.rs", "a work\n", "a work");
+        handoff(&wta, None, "").unwrap();
+
+        let b = w.clone_ctx("b", "arnav/b");
+        let cb = claim(&b, ca.task).unwrap();
+        let wtb = w.in_worktree(&b, &cb, false);
+        work(&cb.worktree, "src/token.rs", "b work\n", "b work");
+        let b_sha = head(&cb.worktree);
+        handoff(&wtb, None, "").unwrap();
+
+        // A committed more locally after handing off, and has an uncommitted edit.
+        work(&ca.worktree, "src/other.rs", "a extra\n", "a extra");
+        let a_extra = head(&ca.worktree);
+        std::fs::write(ca.worktree.join("src/other.rs"), "dirty\n").unwrap();
+        match claim(&a, ca.task) {
+            Err(Error::Conflict(m)) => assert!(m.contains("uncommitted"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            std::fs::read_to_string(ca.worktree.join("src/other.rs")).unwrap(),
+            "dirty\n",
+            "uncommitted work is never discarded"
+        );
+
+        run(&ca.worktree, &["checkout", "--", "src/other.rs"]);
+        let ca2 = claim(&a, ca.task).unwrap();
+        assert_eq!(head(&ca2.worktree), b_sha);
+        assert_eq!(
+            a.git
+                .rev_parse("refs/breaker/stale/task/P01-T01")
+                .as_deref(),
+            Some(a_extra.as_str())
+        );
     }
 
     #[test]
