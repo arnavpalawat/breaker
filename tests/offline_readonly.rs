@@ -288,7 +288,7 @@ fn mock_github_drop_mid_sync_then_recover() {
             assert_eq!(t1.claim.holder.as_ref().unwrap().as_str(), "lead/agent-1");
         }
     }
-    mock.clear_faults();
+    mock.clear_faults(&w.slug());
     sync_retry(&*gh, &store, &phases, &cfg, T0 + 100).unwrap();
     let snap = store.read_snapshot().unwrap();
     let t2 = snap.tasks.iter().find(|t| t.issue == p.issues[1]).unwrap();

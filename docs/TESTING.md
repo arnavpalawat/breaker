@@ -78,9 +78,9 @@ increasing across the server.
 
 Test controls: `add_repo`, `add_token(token, login, association)`, `seed_issue`,
 `seed_pull_request`, `comment_as(slug, issue, login, association, at, body)`, `set_now`,
-`set_page_cap` (forces pagination), `fault(method, path_substring, kind, times)` with
+`set_page_cap(scope, cap)` (forces pagination for one repo), `fault(method, path_substring, kind, times)` with
 `Status(code)`, `RateLimited` (403 + `x-ratelimit-remaining: 0`), `TooMany` (429 +
-`retry-after`) or `Drop` (close without answering), and `requests()` (a log with the auth
+`retry-after`) or `Drop` (close without answering), `clear_faults(scope)`, and `requests()` (a log with the auth
 header, user agent, accept, API version and `If-None-Match` of every request).
 
 `BREAKER_API_URL` is process-global, so in-process tests share one server (`global_mock()`)
@@ -118,7 +118,7 @@ git diff tests/fixtures/golden   # review every change before committing it
   held and `sync` returns `skipped: true`. Production treats that as benign; tests that need a
   real sync use `support::sync_retry`.
 - **Shared mock.** All in-process tests in one binary share one mock server; give each test its
-  own `World` (unique slug), never a fixed one.
+  own `World` (unique slug), never a fixed one, and scope faults and page caps to that slug.
 
 ## Adding a test
 

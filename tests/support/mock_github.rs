@@ -111,7 +111,8 @@ struct State {
     faults: VecDeque<Fault>,
     next_comment: u64,
     now: Option<i64>,
-    page_cap: Option<usize>,
+    /// (path scope, cap): caps per_page for requests whose path contains the scope.
+    page_caps: Vec<(String, usize)>,
 }
 
 impl State {
@@ -187,9 +188,14 @@ impl MockGitHub {
         self.state.lock().unwrap().now = t;
     }
 
-    /// Caps per_page so pagination is exercised with few items.
-    pub fn set_page_cap(&self, cap: Option<usize>) {
-        self.state.lock().unwrap().page_cap = cap;
+    /// Caps per_page for requests whose path contains `scope` (e.g. a repo slug), so
+    /// pagination is exercised with few items. None removes the cap.
+    pub fn set_page_cap(&self, scope: &str, cap: Option<usize>) {
+        let mut s = self.state.lock().unwrap();
+        s.page_caps.retain(|(k, _)| k != scope);
+        if let Some(c) = cap {
+            s.page_caps.push((scope.to_string(), c));
+        }
     }
 
     /// Fails the next `times` requests whose path contains `path_contains` (and method, if given).
@@ -202,8 +208,14 @@ impl MockGitHub {
         });
     }
 
-    pub fn clear_faults(&self) {
-        self.state.lock().unwrap().faults.clear();
+    /// Removes the queued faults whose path filter contains `scope` (e.g. a repo slug).
+    /// Scope it: the process-wide mock is shared by tests running in parallel.
+    pub fn clear_faults(&self, scope: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .faults
+            .retain(|f| !f.path_contains.contains(scope));
     }
 
     pub fn requests(&self) -> Vec<LoggedRequest> {
@@ -556,14 +568,14 @@ fn comment_json(c: &MComment) -> Value {
     })
 }
 
-fn paginate(s: &State, req: &Request, items: Vec<Value>) -> Response {
+fn paginate(cap: Option<usize>, req: &Request, items: Vec<Value>) -> Response {
     let mut per: usize = req
         .query
         .get("per_page")
         .and_then(|v| v.parse().ok())
         .unwrap_or(30)
         .clamp(1, 100);
-    if let Some(cap) = s.page_cap {
+    if let Some(cap) = cap {
         per = per.min(cap);
     }
     let page: usize = req
@@ -647,10 +659,11 @@ fn route(s: &mut State, req: &Request, user: Option<&(String, String)>) -> Respo
     let slug = format!("{}/{}", segs[1], segs[2]);
     let now = s.now();
     let next_comment = s.next_comment;
-    let page_state = State {
-        page_cap: s.page_cap,
-        ..State::default()
-    };
+    let cap = s
+        .page_caps
+        .iter()
+        .find(|(k, _)| req.path.contains(k.as_str()))
+        .map(|(_, c)| *c);
     let Some(r) = s.repos.get_mut(&slug) else {
         return Response::message(404, "Not Found");
     };
@@ -682,7 +695,7 @@ fn route(s: &mut State, req: &Request, user: Option<&(String, String)>) -> Respo
                 items.reverse();
             }
             let v = items.iter().map(|i| issue_json(&base, i, r)).collect();
-            paginate(&page_state, req, v)
+            paginate(cap, req, v)
         }
         ("POST", ["issues"]) => {
             let Some(b) = body_json(req) else {
@@ -758,7 +771,7 @@ fn route(s: &mut State, req: &Request, user: Option<&(String, String)>) -> Respo
                         r.comments.iter().filter(|c| c.issue == num).collect();
                     cs.sort_by_key(|c| c.id);
                     let v = cs.into_iter().map(comment_json).collect();
-                    paginate(&page_state, req, v)
+                    paginate(cap, req, v)
                 }
                 ("POST", ["comments"]) => {
                     let Some(body) = body_json(req)

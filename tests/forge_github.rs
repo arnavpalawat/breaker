@@ -122,9 +122,9 @@ fn lists_every_page_ascending_and_skips_pull_requests() {
     let closed = m.seed_issue(&slug, "[P01-T09] closed", "", &["breaker"]);
     let f = github_forge(&w, Some(&token));
     f.close_issue(closed).unwrap();
-    m.set_page_cap(Some(2));
+    m.set_page_cap(&slug, Some(2));
     let got = f.list_issues("breaker");
-    m.set_page_cap(None);
+    m.set_page_cap(&slug, None);
     let got = got.unwrap();
     let nums: Vec<u64> = got.iter().map(|i| i.number).collect();
     let mut sorted = nums.clone();
@@ -142,9 +142,9 @@ fn lists_every_page_ascending_and_skips_pull_requests() {
     for k in 0..5 {
         m.comment_as(&slug, n, "team", "OWNER", None, &format!("c{k}"));
     }
-    m.set_page_cap(Some(2));
+    m.set_page_cap(&slug, Some(2));
     let cs = f.list_comments(n);
-    m.set_page_cap(None);
+    m.set_page_cap(&slug, None);
     let cs = cs.unwrap();
     assert_eq!(
         cs.iter().map(|c| c.body.as_str()).collect::<Vec<_>>(),
@@ -205,7 +205,7 @@ fn rate_limits_return_promptly_with_a_retry_hint() {
             }
             other => panic!("expected Error::Http for {kind:?}, got {other:?}"),
         }
-        m.clear_faults();
+        m.clear_faults(&w.slug());
     }
 }
 
@@ -223,7 +223,7 @@ fn server_errors_and_drops_are_errors_not_panics() {
         f.list_issues("breaker"),
         Err(Error::Http { status: 502, .. })
     ));
-    m.clear_faults();
+    m.clear_faults(&w.slug());
     m.fault(
         None,
         &format!("/repos/{}/issues", w.slug()),
@@ -232,7 +232,7 @@ fn server_errors_and_drops_are_errors_not_panics() {
     );
     let e = f.list_issues("breaker").unwrap_err();
     assert!(matches!(e, Error::Network(_) | Error::Http { .. }), "{e:?}");
-    m.clear_faults();
+    m.clear_faults(&w.slug());
     assert!(matches!(
         f.get_issue(999_999),
         Err(Error::NotFound(_)) | Err(Error::Http { status: 404, .. })
