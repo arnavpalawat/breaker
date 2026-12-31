@@ -60,7 +60,7 @@ pub fn find(git: &Git, host: &str, env: &dyn Fn(&str) -> Option<String>) -> Opti
     if !valid_host(host) {
         return None;
     }
-    if let Some(token) = from_git(git, host) {
+    if let Some(token) = from_git(git, host, credential_timeout(env)) {
         return Some(Credential {
             token,
             source: Source::GitCredential,
@@ -106,10 +106,22 @@ fn valid_host(host: &str) -> bool {
     name_ok && port_ok
 }
 
-fn from_git(git: &Git, host: &str) -> Option<String> {
+/// How long a credential helper may take before breaker gives up and runs read-only.
+/// Overridable for tests with BREAKER_CREDENTIAL_TIMEOUT_MS.
+const CREDENTIAL_TIMEOUT_DEFAULT_MS: u64 = 5000;
+
+fn credential_timeout(env: &dyn Fn(&str) -> Option<String>) -> std::time::Duration {
+    let ms = env("BREAKER_CREDENTIAL_TIMEOUT_MS")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(CREDENTIAL_TIMEOUT_DEFAULT_MS);
+    std::time::Duration::from_millis(ms)
+}
+
+fn from_git(git: &Git, host: &str, timeout: std::time::Duration) -> Option<String> {
     let input = format!("protocol=https\nhost={host}\n\n");
     let out = git
-        .run_opts(&["credential", "fill"], Some(&input), &[])
+        .run_timeout(&["credential", "fill"], Some(&input), &[], timeout)
         .ok()?;
     if out.status != 0 {
         return None;
@@ -278,6 +290,20 @@ mod tests {
         let git = repo_with_helper(&sb, Some(HELPER));
         let c = find(&git, HOST, &env_of(&[])).unwrap();
         assert_eq!((c.token.as_str(), c.source), ("tok", Source::GitCredential));
+    }
+
+    #[test]
+    fn hanging_helper_times_out_to_read_only() {
+        let sb = Sandbox::new();
+        let git = repo_with_helper(&sb, Some("!f() { sleep 30; echo password=late; }; f"));
+        let t = Instant::now();
+        let env = env_of(&[("BREAKER_CREDENTIAL_TIMEOUT_MS", "300")]);
+        assert!(find(&git, HOST, &env).is_none());
+        assert!(
+            t.elapsed() < Duration::from_secs(5),
+            "took {:?}",
+            t.elapsed()
+        );
     }
 
     #[test]

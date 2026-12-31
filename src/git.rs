@@ -32,6 +32,28 @@ impl Git {
         stdin: Option<&str>,
         env: &[(&str, &str)],
     ) -> Result<Output> {
+        self.run_limited(args, stdin, env, None)
+    }
+
+    /// Like `run_opts`, but kills git and returns `Error::Other` if it hasn't exited within
+    /// `timeout` (e.g. a credential helper waiting on a GUI sign-in).
+    pub fn run_timeout(
+        &self,
+        args: &[&str],
+        stdin: Option<&str>,
+        env: &[(&str, &str)],
+        timeout: std::time::Duration,
+    ) -> Result<Output> {
+        self.run_limited(args, stdin, env, Some(timeout))
+    }
+
+    fn run_limited(
+        &self,
+        args: &[&str],
+        stdin: Option<&str>,
+        env: &[(&str, &str)],
+        timeout: Option<std::time::Duration>,
+    ) -> Result<Output> {
         let mut cmd = Command::new("git");
         cmd.args(args)
             .current_dir(&self.cwd)
@@ -53,16 +75,57 @@ impl Git {
         let mut child = cmd
             .spawn()
             .map_err(|e| Error::Other(format!("couldn't run git: {e}")))?;
-        if let Some(input) = stdin {
-            if let Some(mut s) = child.stdin.take() {
-                s.write_all(input.as_bytes())?;
+        // Write stdin and drain stdout/stderr on threads so a full pipe never deadlocks
+        // and a timeout can still fire.
+        let writer = match (stdin, child.stdin.take()) {
+            (Some(input), Some(mut s)) => {
+                let input = input.to_string();
+                Some(std::thread::spawn(move || s.write_all(input.as_bytes())))
             }
+            _ => None,
+        };
+        let drain = |r: Option<Box<dyn std::io::Read + Send>>| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                if let Some(mut r) = r {
+                    let _ = r.read_to_end(&mut buf);
+                }
+                buf
+            })
+        };
+        let out_t = drain(child.stdout.take().map(|r| Box::new(r) as _));
+        let err_t = drain(child.stderr.take().map(|r| Box::new(r) as _));
+        let status = match timeout {
+            None => child.wait()?,
+            Some(limit) => {
+                let deadline = std::time::Instant::now() + limit;
+                loop {
+                    if let Some(st) = child.try_wait()? {
+                        break st;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(Error::Other(format!(
+                            "git {} did not finish within {}s",
+                            args.first().copied().unwrap_or(""),
+                            limit.as_secs()
+                        )));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+        };
+        if let Some(w) = writer {
+            // A git that exits without reading all of stdin gives EPIPE: not an error here.
+            let _ = w.join();
         }
-        let out = child.wait_with_output()?;
+        let stdout = out_t.join().unwrap_or_default();
+        let stderr = err_t.join().unwrap_or_default();
         Ok(Output {
-            status: out.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            status: status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&stderr).into_owned(),
         })
     }
 
