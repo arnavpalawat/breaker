@@ -1,0 +1,33 @@
+[package]
+name = "breaker"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "Multiplayer for coding agents: plan, claim, build and hand off work through GitHub Issues"
+repository = "https://github.com/arnavpalawat/breaker"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "breaker"
+path = "src/main.rs"
+
+# The dependency set is fixed for the swarm: adding a crate needs a recorded decision
+# (binary size budget ~3 MB stripped). See docs/PLAN.md "Dependencies".
+[dependencies]
+ureq = { version = "2", default-features = false, features = ["tls", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+lexopt = "0.3"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+# panic = "unwind" (default) on purpose: hooks catch panics and fail open.

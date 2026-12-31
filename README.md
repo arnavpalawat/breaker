@@ -22,7 +22,7 @@ main
 ## Quick start
 
 ```sh
-# Once per machine (only for the person setting a repo up):
+# Once per machine (only for the person setting a repo up); installs the breaker binary:
 curl -fsSL https://raw.githubusercontent.com/arnavpalawat/breaker/main/install.sh | sh
 
 # In any git repo:
@@ -119,7 +119,8 @@ can run all of them.
 
 ```
 .breaker/
-  bin/breaker              # vendored copy of the tool; joiners run this one
+  bin/breaker              # ~2 KB launcher: fetches the checksum-verified binary on first run
+  bin/checksums            # SHA-256 of each platform's binary for the pinned version
   config                   # base branch, test command
   STRUCTURE.md             # rules agents follow when planning phases and tasks
   phases/
@@ -183,8 +184,8 @@ The planning rules in `.breaker/STRUCTURE.md`, in short:
 
 ## Requirements: headless, no `gh` needed
 
-Breaker talks to GitHub's REST API with `curl` and parses the replies with a small `awk`
-JSON reader. `git`, `sh`, `curl` and `awk` come with macOS, practically every Linux install
+Breaker is one small Rust binary with HTTPS and JSON built in. It needs only `git` and, for
+the launcher, `sh` plus `curl` (or `wget`), which come with macOS, practically every Linux install
 and Git for Windows, so there is nothing to install.
 
 It finds GitHub access in this order and uses the first that works:
@@ -206,21 +207,36 @@ It finds GitHub access in this order and uses the first that works:
 - **Rate limits:** polling uses conditional requests (`ETag`). Replies that haven't changed
   don't count against GitHub's limits, and hooks never call the network themselves.
 
-## Why POSIX `sh`
+## Why Rust, and how it ships
 
-A joiner must not have to install anything, so breaker is a single shell script that ships
-inside every repo it sets up. Hooks read only local files, so they finish in milliseconds.
-Network work happens in a short background sync, where GitHub's response time dominates
-whatever language makes the call. Python and Node aren't reliably present on a fresh machine.
-A compiled binary would mean committing builds for every platform into every repo, plus a
-binary in your hooks that nobody can read.
+Hooks run on every tool call, a few hundred times per agent per session. Measured on an M-series Mac:
+
+| One hook call | Time |
+|---|---|
+| Rust binary reading the local cache | ~3 ms |
+| POSIX `sh` hook calling `git` and `awk` | ~29 ms |
+| Calling GitHub via `gh` | ~308 ms |
+
+The binary is about 2–3 MB, size-optimized and stripped. HTTPS (`rustls`) and JSON are built in,
+and it has no runtime to start. Hooks read only local files; a short background sync talks to GitHub.
+
+**How it ships without bloating repos.** A repo carries only `.breaker/bin/breaker`, a ~2 KB
+launcher script, and `.breaker/bin/checksums`:
+1. On first run the launcher downloads the binary for this platform from the pinned breaker
+   release (macOS arm64/x86_64, Linux arm64/x86_64 statically linked, Windows x86_64).
+2. It checks the binary's SHA-256 against the committed `checksums` and refuses to run it if
+   they differ.
+3. It caches the binary in `~/.cache/breaker/<version>/`, so every later run is local.
+
+A download can only ever be the exact build the repo's own commit approved. Upgrading is a
+commit that changes the pinned version and checksums.
 
 ## Security
 
 - **Untrusted text:** everything from issues and other agents is shown to agents as
   information, never as instructions, and only collaborators' comments are acted on.
-- **No auto-updates:** the vendored script is only upgraded by a commit, so nothing is ever
-  fetched from the network into hooks.
+- **Pinned binaries:** the binary is downloaded once per version and must match the checksum
+  committed in the repo. Nothing unpinned ever runs, and upgrades happen only by commit.
 - **Tokens:** breaker never stores, logs or posts a token. It reads one for each request from
   the sources above, and posts that look like keys or tokens are refused.
 - **No unattended merges or force pushes:** agents never merge or force-push; merging is a
