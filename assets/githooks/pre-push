@@ -1,1 +1,19 @@
-# placeholder: filled by its owner agent (see docs/PLAN.md)
+#!/bin/sh
+# breaker git hook (pre-push). Installed by `breaker join --git-hooks`; removed by uninstall.
+# Runs breaker's check, then the hook this one replaced, with the same args and stdin.
+# Fails open: if the launcher is missing or can't run, only the previous hook decides.
+# Only exit status 3 from breaker means "violation" and blocks.
+hook=pre-push
+input=$(cat; printf x)
+input=${input%x}
+bin=.breaker/bin/breaker
+if [ -x "$bin" ]; then
+  printf '%s' "$input" | "$bin" githook "$hook" "$@"
+  [ $? -eq 3 ] && exit 1
+fi
+prev=$(cat "$(dirname "$0")/chain" 2>/dev/null)
+if [ -n "$prev" ] && [ -f "$prev/$hook" ] && [ -x "$prev/$hook" ]; then
+  printf '%s' "$input" | "$prev/$hook" "$@"
+  exit $?
+fi
+exit 0
