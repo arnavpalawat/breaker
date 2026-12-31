@@ -494,8 +494,22 @@ mod tests {
         }
     }
 
+    /// `sync` that retries while skipped. Any process forked by a parallel test holds
+    /// copies of this process's open fds (lock files included) until it execs, so a lock
+    /// we just released can look held for a moment. Production treats skipped as benign.
+    fn sync_t(f: &dyn Forge, s: &Store, phases: &[Phase], cfg: &Config, now: i64) -> SyncReport {
+        for _ in 0..200 {
+            let r = sync(f, s, phases, cfg, now).unwrap();
+            if !r.skipped {
+                return r;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("sync stayed locked");
+    }
+
     fn run(e: &Env, phases: &[Phase]) -> SyncReport {
-        sync(&e.forge, &e.store, phases, &Config::default(), NOW).unwrap()
+        sync_t(&e.forge, &e.store, phases, &Config::default(), NOW)
     }
 
     fn all_events(s: &Store) -> Vec<Event> {
@@ -694,13 +708,13 @@ mod tests {
             claim_expiry_hours: 1,
             ..Config::default()
         };
-        sync(&e.forge, &e.store, &[], &cfg, NOW).unwrap();
+        sync_t(&e.forge, &e.store, &[], &cfg, NOW);
         let s = e.store.read_snapshot().unwrap();
         assert_eq!(s.tasks[0].claim.holder, Some(aid("bo/b1")));
         assert_eq!(s.tasks[0].claim.claim_comment, Some(first.id));
 
         // Two hours later the claim has expired (expiry comes from the config).
-        sync(&e.forge, &e.store, &[], &cfg, NOW + 7200).unwrap();
+        sync_t(&e.forge, &e.store, &[], &cfg, NOW + 7200);
         let s = e.store.read_snapshot().unwrap();
         assert_eq!(s.tasks[0].claim.holder, None);
         assert_eq!(s.tasks[0].claim.expired_holder, Some(aid("bo/b1")));
@@ -853,7 +867,7 @@ mod tests {
         }
         // The fake stamps posted comments with the real clock, so sync at that time.
         let now = crate::clock::now();
-        let r = sync(&e.forge, &e.store, &[], &Config::default(), now).unwrap();
+        let r = sync_t(&e.forge, &e.store, &[], &Config::default(), now);
         assert_eq!(r.posted, 3);
         assert!(outbox_ids(&e.store).is_empty());
         assert_eq!(bodies(&e.forge, t), queued);
@@ -911,7 +925,7 @@ mod tests {
         for (id, issue, body) in queue {
             e.store.outbox_push(item(id, issue, body)).unwrap();
         }
-        let r = sync(&flaky, &e.store, &[], &Config::default(), NOW).unwrap();
+        let r = sync_t(&flaky, &e.store, &[], &Config::default(), NOW);
         assert_eq!(r.posted, 2);
         assert_eq!(
             outbox_ids(&e.store),
@@ -935,7 +949,7 @@ mod tests {
             write: &no_cred,
             fail_comments_on: None,
         };
-        let r = sync(&ro, &e.store, &[], &Config::default(), NOW).unwrap();
+        let r = sync_t(&ro, &e.store, &[], &Config::default(), NOW);
         assert!(r.read_only);
         assert_eq!(r.posted, 0);
         assert_eq!(r.new_events, 1);
@@ -946,7 +960,7 @@ mod tests {
         assert_eq!(bodies(&e.forge, t).len(), 1);
 
         // An empty read-only forge syncs to an empty snapshot without error.
-        let r = sync(&no_cred, &e.store, &[], &Config::default(), NOW).unwrap();
+        let r = sync_t(&no_cred, &e.store, &[], &Config::default(), NOW);
         assert!(r.read_only);
         assert_eq!(r.tasks, 0);
     }
@@ -955,9 +969,9 @@ mod tests {
     fn lock_contention_skips() {
         let e = env();
         new_task(&e.forge, "P01-T01", "x", TaskStatus::Open);
-        let held = e.store.try_lock("sync").unwrap().expect("lock is free");
+        let held = e.store.lock("sync").unwrap();
         assert_eq!(
-            run(&e, &[]),
+            sync(&e.forge, &e.store, &[], &Config::default(), NOW).unwrap(),
             SyncReport {
                 skipped: true,
                 ..SyncReport::default()
@@ -1018,14 +1032,24 @@ mod tests {
             ..Snapshot::default()
         };
         e.store.write_snapshot(&before).unwrap();
-        assert!(sync(&Down, &e.store, &[], &Config::default(), NOW).is_err());
+        let failed = (0..200).any(
+            |_| match sync(&Down, &e.store, &[], &Config::default(), NOW) {
+                Err(_) => true,
+                Ok(r) => {
+                    assert!(r.skipped, "only a (spurious) skip may succeed");
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    false
+                }
+            },
+        );
+        assert!(failed);
         assert_eq!(outbox_ids(&e.store), ["o0"], "item kept");
         assert_eq!(
             e.store.read_snapshot().unwrap(),
             before,
             "snapshot untouched"
         );
-        assert!(e.store.try_lock("sync").unwrap().is_some(), "lock released");
+        assert!(!run(&e, &[]).skipped, "lock released");
     }
 
     #[test]
@@ -1081,14 +1105,13 @@ mod tests {
         e.forge
             .comment_as(t, "arnav", Association::Owner, NOW, "/claim arnav/a1");
         run(&e, &[]);
-        let r = sync(
+        let r = sync_t(
             &NoComments(&e.forge),
             &e.store,
             &[],
             &Config::default(),
             NOW,
-        )
-        .unwrap();
+        );
         assert_eq!(r.tasks, 1);
         let s = e.store.read_snapshot().unwrap();
         assert_eq!(s.tasks[0].claim.holder, Some(aid("arnav/a1")));
