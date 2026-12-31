@@ -76,7 +76,7 @@ main() {
   IFS= read -r first <"$tmp/checksums" || :
   [ "$first" = "version $version" ] || die "checksums.txt is not for v$version (got '$first')"
   want=
-  while IFS= read -r line; do
+  while IFS= read -r line || [ -n "$line" ]; do
     case $line in *"  $asset") want=${line%%  *} ;; esac
   done <"$tmp/checksums"
   case $want in *[!0-9a-f]*) want= ;; esac

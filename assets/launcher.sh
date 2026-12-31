@@ -32,7 +32,7 @@ esac
 if [ -z "$o" ] || [ -z "$a" ]; then die "no breaker build for $u"; fi
 f=breaker-$o-$a$x
 h=
-while IFS= read -r l; do case $l in *"  $f") h=${l%%  *} ;; esac; done <"$sums"
+while IFS= read -r l || [ -n "$l" ]; do case $l in *"  $f") h=${l%%  *} ;; esac; done <"$sums"
 case $h in *[!0-9a-f]*) h= ;; esac
 [ ${#h} -eq 64 ] || die "$sums has no valid sha256 for $f"
 c=${XDG_CACHE_HOME:-${HOME:?HOME is not set}/.cache}/breaker/$v/$h
