@@ -1,0 +1,21 @@
+{
+  "permissions": {
+    "allow": ["Bash(make check)"],
+    "deny": ["Read(./.env)"]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          { "type": "command", "command": "./scripts/audit-bash.sh", "timeout": 3 }
+        ]
+      }
+    ],
+    "Notification": [
+      { "hooks": [ { "type": "command", "command": "say done" } ] }
+    ]
+  },
+  "model": "opus",
+  "env": { "FOO": "bar" }
+}

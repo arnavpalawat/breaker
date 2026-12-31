@@ -1,0 +1,5 @@
+build/
+
+# breaker:begin
+/.claude/old-path/
+# breaker:end

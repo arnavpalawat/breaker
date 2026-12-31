@@ -1,0 +1,1 @@
+{"session_id":"{{SESSION}}","transcript_path":"{{TRANSCRIPT}}","cwd":"{{CWD}}","permission_mode":"default","hook_event_name":"PreToolUse","tool_name":"Write","tool_input":{"file_path":"{{CWD}}/src/authority.rs","content":"// not inside src/auth/\n"},"tool_use_id":"toolu_01TRAP"}

@@ -1,0 +1,1 @@
+{"session_id":"{{SESSION}}","transcript_path":"{{TRANSCRIPT}}","cwd":"{{CWD}}","permission_mode":"default","hook_event_name":"PreToolUse","tool_name":"Edit","tool_input":{"file_path":"{{CWD}}/src/auth/token.rs","old_string":"pub struct Token;","new_string":"pub struct Token(u64);","replace_all":false},"tool_use_id":"toolu_01ABCDEF"}

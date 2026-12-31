@@ -1,0 +1,4 @@
+# hand-tuned
+base_branch = trunk
+test_command = "make test"
+claim_expiry_hours = 8
