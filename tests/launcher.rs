@@ -8,6 +8,23 @@ fn launcher_tests_skipped_on_windows() {
     println!("note: launcher.sh tests are skipped on Windows (they need a POSIX sh)");
 }
 
+/// Regression: the binary embeds assets/launcher.sh verbatim and writes it into repos, so a
+/// checkout that converted it to CRLF (Windows `core.autocrlf=true`) would ship a launcher no
+/// sh can run. Runs on every platform, so the Windows CI job catches such a checkout.
+#[test]
+fn shell_assets_have_lf_line_endings() {
+    for (name, body) in [
+        ("assets/launcher.sh", include_str!("../assets/launcher.sh")),
+        ("install.sh", include_str!("../install.sh")),
+    ] {
+        assert!(
+            !body.contains('\r'),
+            "{name} contains CR characters; check out with core.autocrlf=false"
+        );
+        assert!(body.starts_with("#!/bin/sh\n"), "{name} shebang");
+    }
+}
+
 #[cfg(unix)]
 mod unix {
     use std::fs;
@@ -191,6 +208,47 @@ mod unix {
             assert_eq!(text(&out.stdout), "fake breaker\n[fail]\n");
             assert_eq!(text(&out.stderr), "", "cached path is silent");
         }
+    }
+
+    /// Rewrites the repo's checksums so this host's entry is the last line and the file has no
+    /// final newline (both allowed by validate_checksums). Returns the new contents.
+    fn host_entry_last_without_newline(env: &Env) -> String {
+        let sums = fs::read_to_string(env.checksums()).unwrap();
+        let mut lines: Vec<&str> = sums.lines().collect();
+        let host = format!("  {}", asset_name(current_target()));
+        let i = lines.iter().position(|l| l.ends_with(&host));
+        if let Some(i) = i {
+            let l = lines.remove(i);
+            lines.push(l);
+        }
+        let out = lines.join("\n");
+        assert!(!out.ends_with('\n'));
+        validate_checksums(&out).expect("no final newline is valid");
+        fs::write(env.checksums(), &out).unwrap();
+        out
+    }
+
+    #[test]
+    fn accepts_checksums_without_final_newline() {
+        // Regression: `while read` dropped an unterminated last line, so a valid file whose
+        // last entry was this host's (e.g. windows-x86_64.exe, last in releases) was rejected.
+        for shell in shells() {
+            let env = setup();
+            host_entry_last_without_newline(&env);
+            let out = env.run(&mut env.cmd(shell), &["x"], "");
+            assert!(out.status.success(), "{shell:?}: {}", text(&out.stderr));
+            assert_eq!(text(&out.stdout), "fake breaker\n[x]\n");
+        }
+        // Dev mode with no newline at all.
+        let env = setup();
+        fs::write(env.checksums(), "dev").unwrap();
+        let fake = env.root.join("dev-bin");
+        write_exec(&fake, FAKE_BIN);
+        let mut c = env.cmd(None);
+        c.env("BREAKER_BIN", &fake);
+        let out = env.run(&mut c, &["d"], "");
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        assert_eq!(text(&out.stdout), "fake breaker\n[d]\n");
     }
 
     #[test]
@@ -388,6 +446,19 @@ mod unix {
         let out = env.install(&[("BREAKER_VERSION", "0.1.0"), ("PATH", &path)]);
         assert!(out.status.success(), "{}", text(&out.stderr));
         assert!(!text(&out.stderr).contains("not on your PATH"));
+    }
+
+    #[test]
+    fn install_accepts_checksums_without_final_newline() {
+        let env = setup();
+        let sums = host_entry_last_without_newline(&env);
+        fs::write(env.release.join(format!("v{VERSION}/checksums.txt")), sums).unwrap();
+        let out = env.install(&[("BREAKER_VERSION", VERSION)]);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        assert_eq!(
+            fs::read_to_string(env.prefix().join("breaker")).unwrap(),
+            FAKE_BIN
+        );
     }
 
     #[test]

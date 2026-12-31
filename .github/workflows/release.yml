@@ -43,6 +43,10 @@ jobs:
           - { name: windows-x86_64, triple: x86_64-pc-windows-msvc, os: windows-latest, tool: cargo, ext: .exe }
     runs-on: ${{ matrix.os }}
     steps:
+      # Windows runners default to core.autocrlf=true; the binary embeds assets/launcher.sh,
+      # and a CRLF launcher cannot run under any sh. Check out byte-exact LF files.
+      - name: Keep LF line endings
+        run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -53,6 +57,12 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-zigbuild
+      - name: Embedded assets must be LF-only
+        shell: bash
+        run: |
+          if grep -rlI $'\r' assets; then
+            echo "::error::CR characters in assets/ (would be embedded in the binary)"; exit 1
+          fi
       - name: Build
         shell: bash
         env:
