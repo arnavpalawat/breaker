@@ -1,0 +1,130 @@
+name: release
+
+# Push a tag vX.Y.Z (matching Cargo.toml's version) to build every target, write
+# checksums.txt in the format defined in src/release.rs, and publish the GitHub release.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tag must be a valid version and match Cargo.toml
+        shell: bash
+        run: |
+          tag=${GITHUB_REF_NAME#v}
+          if ! [[ $tag =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$ ]]; then
+            echo "::error::tag $GITHUB_REF_NAME is not vX.Y.Z[-pre]"; exit 1
+          fi
+          crate=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          if [ "$tag" != "$crate" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version $crate"; exit 1
+          fi
+
+  build:
+    needs: preflight
+    name: build ${{ matrix.name }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { name: darwin-arm64, triple: aarch64-apple-darwin, os: macos-latest, tool: cargo }
+          - { name: darwin-x86_64, triple: x86_64-apple-darwin, os: macos-latest, tool: cargo }
+          - { name: linux-arm64, triple: aarch64-unknown-linux-musl, os: ubuntu-latest, tool: zigbuild }
+          - { name: linux-x86_64, triple: x86_64-unknown-linux-musl, os: ubuntu-latest, tool: zigbuild }
+          - { name: windows-x86_64, triple: x86_64-pc-windows-msvc, os: windows-latest, tool: cargo, ext: .exe }
+    runs-on: ${{ matrix.os }}
+    steps:
+      # Windows runners default to core.autocrlf=true; the binary embeds assets/launcher.sh,
+      # and a CRLF launcher cannot run under any sh. Check out byte-exact LF files.
+      - name: Keep LF line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.triple }}
+      - if: matrix.tool == 'zigbuild'
+        uses: mlugg/setup-zig@v2
+      - if: matrix.tool == 'zigbuild'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
+      - name: Embedded assets must be LF-only
+        shell: bash
+        run: |
+          if grep -rlI $'\r' assets; then
+            echo "::error::CR characters in assets/ (would be embedded in the binary)"; exit 1
+          fi
+      - name: Build
+        shell: bash
+        env:
+          # Static MSVC runtime so the Windows binary needs no VC++ redistributable.
+          RUSTFLAGS: ${{ matrix.os == 'windows-latest' && '-C target-feature=+crt-static' || '' }}
+        run: |
+          if [ "${{ matrix.tool }}" = zigbuild ]; then
+            cargo zigbuild --release --locked --target "${{ matrix.triple }}"
+          else
+            cargo build --release --locked --target "${{ matrix.triple }}"
+          fi
+          mkdir -p dist
+          cp "target/${{ matrix.triple }}/release/breaker${{ matrix.ext }}" "dist/breaker-${{ matrix.name }}${{ matrix.ext }}"
+          ls -l dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: breaker-${{ matrix.name }}
+          path: dist/breaker-${{ matrix.name }}${{ matrix.ext }}
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: breaker-*
+          merge-multiple: true
+      - name: Write checksums.txt
+        shell: bash
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          {
+            echo "version ${GITHUB_REF_NAME#v}"
+            for t in darwin-arm64 darwin-x86_64 linux-arm64 linux-x86_64 windows-x86_64; do
+              f=breaker-$t
+              if [ "$t" = windows-x86_64 ]; then f=$f.exe; fi
+              test -s "$f" || { echo "::error::missing asset $f"; exit 1; }
+              sha256sum "$f"
+            done
+          } > checksums.txt
+          # Same shape src/release.rs validate_checksums enforces.
+          test "$(wc -l < checksums.txt)" -eq 6
+          head -n 1 checksums.txt | grep -Eq '^version [0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'
+          if tail -n +2 checksums.txt | grep -Evq '^[0-9a-f]{64}  breaker-[a-z0-9_-]+(\.exe)?$'; then
+            echo "::error::malformed checksums.txt"; exit 1
+          fi
+          cat checksums.txt
+          ls -l
+      - name: Create GitHub release
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          pre=
+          case "$GITHUB_REF_NAME" in *-*) pre=--prerelease ;; esac
+          gh release create "$GITHUB_REF_NAME" $pre --verify-tag \
+            --title "breaker $GITHUB_REF_NAME" --generate-notes \
+            breaker-darwin-arm64 breaker-darwin-x86_64 breaker-linux-arm64 \
+            breaker-linux-x86_64 breaker-windows-x86_64.exe checksums.txt
