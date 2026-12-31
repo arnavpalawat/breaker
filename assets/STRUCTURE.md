@@ -31,7 +31,8 @@ change alone, in parallel with other agents, without asking anything.
   commands derive it from the title.
 - The directory number, file number and front-matter id must agree, and `branch` must be
   `phase/<dir name>` (`name-matches-frontmatter`). No two phases/tasks share an id (`id-duplicate`).
-- Other names in `.breaker/phases/` are ignored, and so are symlinks.
+- Other names in `.breaker/phases/` are ignored, and so are symlinked phase dirs and task files.
+  A symlinked `.breaker`, `phases` or `PHASE.md`, or a non-regular file, is an error.
 
 ## 3. File format (exact)
 
