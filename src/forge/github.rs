@@ -95,12 +95,13 @@ impl GitHub {
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| default_api_url(host));
+        let api = api.trim_end_matches('/').to_string();
         GitHub {
+            agent: build_agent(READ_TIMEOUT, proxy_for(&api, &env_var)),
             repo,
             host: host.to_string(),
             credential,
-            api: api.trim_end_matches('/').to_string(),
-            agent: build_agent(READ_TIMEOUT),
+            api,
             cache: Mutex::new(HashMap::new()),
             login: OnceLock::new(),
         }
@@ -109,6 +110,7 @@ impl GitHub {
     /// Overrides the API base URL (e.g. a local mock server or a GHES instance).
     pub fn with_api_url(mut self, url: &str) -> GitHub {
         self.api = url.trim().trim_end_matches('/').to_string();
+        self.agent = build_agent(READ_TIMEOUT, proxy_for(&self.api, &env_var));
         self
     }
 
@@ -122,7 +124,7 @@ impl GitHub {
 
     #[cfg(test)]
     fn with_read_timeout(mut self, t: Duration) -> GitHub {
-        self.agent = build_agent(t);
+        self.agent = build_agent(t, proxy_for(&self.api, &env_var));
         self
     }
 
@@ -418,8 +420,91 @@ impl GitHub {
     }
 }
 
-fn build_agent(read: Duration) -> ureq::Agent {
-    ureq::AgentBuilder::new()
+fn env_var(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
+
+/// The proxy to use for `api`, from HTTPS_PROXY / ALL_PROXY (either case), unless NO_PROXY
+/// covers the host or the host is loopback (a local mock server is never proxied). An
+/// unparseable proxy URL is ignored rather than failing every request.
+fn proxy_for(api: &str, env: &dyn Fn(&str) -> Option<String>) -> Option<ureq::Proxy> {
+    let get = |names: &[&str]| {
+        names.iter().find_map(|n| {
+            env(n)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        })
+    };
+    let rest = api.split_once("://").map_or(api, |(_, r)| r);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = if let Some(v6) = authority.strip_prefix('[') {
+        v6.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    }
+    .to_ascii_lowercase();
+    if host.is_empty() || host == "localhost" || host == "::1" || host.starts_with("127.") {
+        return None;
+    }
+    if let Some(no) = get(&["NO_PROXY", "no_proxy"]) {
+        for entry in no.split(',').map(|e| e.trim().to_ascii_lowercase()) {
+            let entry = entry
+                .split(':')
+                .next()
+                .unwrap_or("")
+                .trim_start_matches('*');
+            if entry.is_empty() {
+                continue;
+            }
+            let bare = entry.trim_start_matches('.');
+            if entry == "*" || host == bare || host.ends_with(&format!(".{bare}")) {
+                return None;
+            }
+        }
+        if no.trim() == "*" {
+            return None;
+        }
+    }
+    let url = get(&["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"])?;
+    if !plausible_proxy_url(&url) {
+        return None;
+    }
+    ureq::Proxy::new(&url).ok()
+}
+
+/// `[http://|https://][user[:pass]@]host[:port][/]`: ureq accepts almost anything, so check
+/// the shape first. SOCKS needs a ureq feature we don't build, so it is not plausible.
+fn plausible_proxy_url(url: &str) -> bool {
+    let rest = match url.split_once("://") {
+        Some((scheme, rest))
+            if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") =>
+        {
+            rest
+        }
+        Some(_) => return false,
+        None => url,
+    };
+    let rest = rest.strip_suffix('/').unwrap_or(rest);
+    let hostport = rest.rsplit_once('@').map_or(rest, |(_, h)| h);
+    let (host, port) = match hostport.rsplit_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (hostport, None),
+    };
+    !host.is_empty()
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        && port.is_none_or(|p| (1..=5).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn build_agent(read: Duration, proxy: Option<ureq::Proxy>) -> ureq::Agent {
+    let builder = ureq::AgentBuilder::new().try_proxy_from_env(false);
+    let builder = match proxy {
+        Some(p) => builder.proxy(p),
+        None => builder,
+    };
+    builder
         .timeout_connect(CONNECT_TIMEOUT)
         .timeout_read(read)
         .timeout_write(READ_TIMEOUT)
@@ -1512,5 +1597,71 @@ mod tests {
         assert_eq!(encode("abc-._~09"), "abc-._~09");
         assert_eq!(encode("a:b c/d"), "a%3Ab%20c%2Fd");
         assert_eq!(encode("é"), "%C3%A9");
+    }
+
+    #[test]
+    fn proxy_comes_from_env_and_respects_no_proxy_and_loopback() {
+        let env = |vars: &'static [(&'static str, &'static str)]| {
+            move |n: &str| {
+                vars.iter()
+                    .find(|(k, _)| *k == n)
+                    .map(|(_, v)| v.to_string())
+            }
+        };
+        let api = "https://api.github.com";
+        assert!(proxy_for(api, &env(&[])).is_none());
+        assert!(proxy_for(api, &env(&[("HTTPS_PROXY", "http://proxy.corp:3128")])).is_some());
+        assert!(proxy_for(api, &env(&[("https_proxy", "http://proxy.corp:3128")])).is_some());
+        assert!(proxy_for(api, &env(&[("ALL_PROXY", "http://proxy.corp:3128")])).is_some());
+        // HTTP_PROXY alone is not used for https (curl's convention).
+        assert!(proxy_for(api, &env(&[("HTTP_PROXY", "http://proxy.corp:3128")])).is_none());
+        for no in [
+            "*",
+            "github.com",
+            ".github.com",
+            "api.github.com",
+            "x.org, github.com:443",
+        ] {
+            let vars: &'static [(&str, &str)] = Box::leak(Box::new([
+                ("HTTPS_PROXY", "http://proxy.corp:3128"),
+                (
+                    "NO_PROXY",
+                    Box::leak(no.to_string().into_boxed_str()) as &str,
+                ),
+            ]));
+            assert!(proxy_for(api, &env(vars)).is_none(), "NO_PROXY={no}");
+        }
+        let p = &[
+            ("HTTPS_PROXY", "http://proxy.corp:3128"),
+            ("NO_PROXY", "notgithub.com"),
+        ];
+        assert!(proxy_for(api, &env(p)).is_some());
+        for local in [
+            "http://127.0.0.1:8080",
+            "http://localhost:1/api",
+            "http://[::1]:9",
+        ] {
+            assert!(proxy_for(local, &env(&[("HTTPS_PROXY", "http://proxy.corp:3128")])).is_none());
+        }
+        for bad in [
+            "::not a url::",
+            "socks5://p:1080",
+            "http://",
+            "http://h:99999999",
+            "h o",
+        ] {
+            let vars: &'static [(&str, &str)] = Box::leak(Box::new([(
+                "HTTPS_PROXY",
+                Box::leak(bad.to_string().into_boxed_str()) as &str,
+            )]));
+            assert!(proxy_for(api, &env(vars)).is_none(), "{bad}");
+        }
+        for good in [
+            "proxy.corp:3128",
+            "http://u:p@proxy.corp:3128/",
+            "https://proxy",
+        ] {
+            assert!(plausible_proxy_url(good), "{good}");
+        }
     }
 }
