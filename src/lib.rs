@@ -13,6 +13,7 @@ pub mod githooks;
 pub mod hooks;
 pub mod merge;
 pub mod model;
+pub mod paths;
 pub mod plan;
 pub mod release;
 pub mod sanitize;

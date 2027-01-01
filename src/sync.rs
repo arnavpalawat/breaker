@@ -1266,8 +1266,8 @@ mod tests {
         let lines: Vec<&str> = got.lines().collect();
         assert_eq!(lines[0], "sync --quiet");
         assert_eq!(
-            std::fs::canonicalize(lines[1]).unwrap(),
-            std::fs::canonicalize(dir.path()).unwrap()
+            crate::paths::canonicalize(lines[1]).unwrap(),
+            crate::paths::canonicalize(dir.path()).unwrap()
         );
         assert_eq!(lines[2], lines[3], "child leads its own group (setsid)");
     }

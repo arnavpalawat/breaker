@@ -546,7 +546,7 @@ fn printable(s: &str) -> String {
 /// git may report via different spellings, e.g. /var vs /private/var) agree on one path.
 fn canonical_common_dir(git: &Git) -> Result<PathBuf> {
     let c = git.common_dir()?;
-    Ok(fs::canonicalize(&c).unwrap_or(c))
+    Ok(crate::paths::canonicalize(&c).unwrap_or(c))
 }
 
 fn path_str(p: &Path) -> Result<&str> {
@@ -596,7 +596,10 @@ fn same_dir(git: &Git, configured: &str, ours: &Path) -> bool {
     let Some(p) = resolve_against_root(git, configured) else {
         return false;
     };
-    match (fs::canonicalize(&p), fs::canonicalize(ours)) {
+    match (
+        crate::paths::canonicalize(&p),
+        crate::paths::canonicalize(ours),
+    ) {
         (Ok(a), Ok(b)) => a == b,
         _ => p == ours,
     }
@@ -1135,7 +1138,14 @@ mod tests {
         );
         stage(&g, "README.md", "changed");
         assert!(pre_commit_with(&g, false).is_ok());
-        stage(&g, "weird/a\u{1b}b", "x");
+        // Control characters can't be in Windows file names; there the path check still runs
+        // with an ordinary name.
+        let name = if cfg!(windows) {
+            "weird/ab"
+        } else {
+            "weird/a\u{1b}b"
+        };
+        stage(&g, name, "x");
         let err = pre_commit_with(&g, false).unwrap_err();
         assert!(!err.contains('\u{1b}'), "{err:?}");
     }

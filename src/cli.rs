@@ -1077,7 +1077,7 @@ fn locate(cwd: &Path) -> Result<Located> {
         ))
     })?;
     let common = git.common_dir()?;
-    let common = std::fs::canonicalize(&common).unwrap_or(common);
+    let common = crate::paths::canonicalize(&common).unwrap_or(common);
     let repo_root = primary_checkout(&git, &common, &toplevel);
     Ok(Located {
         git,
@@ -2225,7 +2225,7 @@ mod tests {
                 wt.to_str().unwrap(),
             ],
         );
-        let canon = |p: &Path| std::fs::canonicalize(p).unwrap();
+        let canon = |p: &Path| crate::paths::canonicalize(p).unwrap();
         let from_main = locate(&clone.cwd).unwrap();
         let from_wt = locate(&wt).unwrap();
         assert_eq!(canon(&from_main.repo_root), canon(&clone.cwd));

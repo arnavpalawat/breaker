@@ -403,14 +403,14 @@ pub fn find_common_dir(path: &Path) -> Option<PathBuf> {
     let dot_git = root.join(".git");
     let meta = fs::metadata(&dot_git).ok()?;
     if meta.is_dir() {
-        return fs::canonicalize(&dot_git).ok();
+        return crate::paths::canonicalize(&dot_git).ok();
     }
     let target = read_pointer(&dot_git)?;
     let target = target.strip_prefix("gitdir:")?.trim();
     if target.is_empty() {
         return None;
     }
-    let gitdir = fs::canonicalize(root.join(target)).ok()?;
+    let gitdir = crate::paths::canonicalize(root.join(target)).ok()?;
     if !gitdir.is_dir() {
         return None;
     }
@@ -419,7 +419,7 @@ pub fn find_common_dir(path: &Path) -> Option<PathBuf> {
         return Some(gitdir);
     }
     let rel = read_pointer(&commondir)?;
-    let common = fs::canonicalize(gitdir.join(rel.trim())).ok()?;
+    let common = crate::paths::canonicalize(gitdir.join(rel.trim())).ok()?;
     common.is_dir().then_some(common)
 }
 
@@ -429,7 +429,7 @@ pub fn find_worktree_root(path: &Path) -> Option<PathBuf> {
     let abs = std::path::absolute(path).ok()?;
     // Canonicalize the deepest existing ancestor so a missing leaf still resolves symlinks.
     let start = abs.ancestors().find_map(|a| {
-        let c = fs::canonicalize(a).ok()?;
+        let c = crate::paths::canonicalize(a).ok()?;
         Some(c.join(abs.strip_prefix(a).ok()?))
     })?;
     start
@@ -549,7 +549,7 @@ fn read_last_byte(path: &Path) -> Result<Option<u8>> {
 }
 
 fn canonical_or_same(p: &Path) -> PathBuf {
-    fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+    crate::paths::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
 enum OpenMode {
@@ -1323,7 +1323,7 @@ mod tests {
     // MARK: find_common_dir / find_worktree_root
 
     fn canon(p: &Path) -> PathBuf {
-        fs::canonicalize(p).unwrap()
+        crate::paths::canonicalize(p).unwrap()
     }
 
     #[test]
