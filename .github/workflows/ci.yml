@@ -46,7 +46,7 @@ jobs:
           git config --global user.name "breaker ci"
           git config --global user.email "ci@example.invalid"
           git config --global init.defaultBranch main
-      - run: cargo test --all-targets
+      - run: cargo test --all-targets --no-fail-fast
 
   size:
     name: release build size
