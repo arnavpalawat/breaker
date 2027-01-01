@@ -219,7 +219,7 @@ impl World {
             &ssh,
             &format!(
                 "#!/bin/sh\n# git calls: <ssh> [user@]host '<git-upload-pack|git-receive-pack> '\\''path'\\'''\nfor a; do cmd=$a; done\ncd '{}' || exit 128\nexec sh -c \"$cmd\"\n",
-                remote.display()
+                shell_path(&remote)
             ),
         );
         #[cfg(unix)]
@@ -260,11 +260,14 @@ impl World {
         self.tmp.path().join(rel)
     }
 
+    /// `core.sshCommand` for the fake ssh. Git runs it through a shell (Git for Windows' `sh`
+    /// there), so the path is quoted, uses forward slashes, and the script is run with `sh`.
+    fn ssh_command(&self) -> String {
+        format!("sh '{}'", shell_path(&self.ssh))
+    }
+
     fn configure(&self, dir: &Path) {
-        git(
-            dir,
-            &["config", "core.sshCommand", self.ssh.to_str().unwrap()],
-        );
+        git(dir, &["config", "core.sshCommand", &self.ssh_command()]);
         git(dir, &["config", "ssh.variant", "simple"]);
     }
 
@@ -277,7 +280,7 @@ impl World {
                 "clone",
                 "-q",
                 "-c",
-                &format!("core.sshCommand={}", self.ssh.display()),
+                &format!("core.sshCommand={}", self.ssh_command()),
                 "-c",
                 "ssh.variant=simple",
                 &self.remote_url(),
@@ -654,13 +657,23 @@ pub fn bin_path() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_breaker"))
 }
 
+/// `p` as a POSIX shell (including Git for Windows' `sh`) can use it: forward slashes.
+pub fn shell_path(p: &Path) -> String {
+    p.display().to_string().replace('\\', "/")
+}
+
 /// A directory holding only a `git` symlink (so PATH never exposes `gh` or other tools).
+/// Windows has no unprivileged symlinks: there it is git's own `cmd` directory, which holds
+/// git and Git's own helpers but not `gh`.
 fn git_only_path() -> PathBuf {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(|| {
+        let real = which("git").expect("git on PATH");
+        if cfg!(windows) {
+            return real.parent().unwrap().to_path_buf();
+        }
         let d = test_home().join("bin");
         std::fs::create_dir_all(&d).unwrap();
-        let real = which("git").expect("git on PATH");
         let link = d.join("git");
         if !link.exists() {
             #[cfg(unix)]
@@ -671,10 +684,31 @@ fn git_only_path() -> PathBuf {
     .clone()
 }
 
+/// The sandboxed binary's PATH: git, plus the system's basic tools.
+fn sandbox_path() -> String {
+    let mut dirs = vec![git_only_path()];
+    if cfg!(windows) {
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+        dirs.push(PathBuf::from(root).join("System32"));
+    } else {
+        dirs.push("/usr/bin".into());
+        dirs.push("/bin".into());
+    }
+    std::env::join_paths(dirs)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned()
+}
+
 fn which(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
+    let names: Vec<String> = if cfg!(windows) {
+        vec![format!("{name}.exe"), name.to_string()]
+    } else {
+        vec![name.to_string()]
+    };
     std::env::split_paths(&path)
-        .map(|p| p.join(name))
+        .flat_map(|p| names.iter().map(move |n| p.join(n)).collect::<Vec<_>>())
         .find(|p| p.is_file())
 }
 
@@ -685,7 +719,7 @@ impl Bin {
         std::fs::write(home.path().join(".gitconfig"), "").unwrap();
         let h = home.path();
         let mut vars = BTreeMap::new();
-        let path = format!("{}:/usr/bin:/bin", git_only_path().display());
+        let path = sandbox_path();
         for (k, v) in [
             ("PATH", path),
             ("HOME", h.display().to_string()),
