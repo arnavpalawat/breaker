@@ -704,6 +704,8 @@ impl Bin {
             ("USER", "tester".into()),
             ("LANG", "C".into()),
             ("BREAKER_API_URL", "http://127.0.0.1:9".into()),
+            // Release downloads too: never reach the real GitHub from a test.
+            ("BREAKER_DOWNLOAD_BASE", "http://127.0.0.1:9".into()),
             ("BREAKER_CLAIM_SETTLE_MS", "0".into()),
             ("GIT_AUTHOR_NAME", "Test".into()),
             ("GIT_AUTHOR_EMAIL", "test@example.invalid".into()),
