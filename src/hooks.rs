@@ -493,7 +493,7 @@ fn repo_relative(ctx: &Ctx, raw: &str) -> Option<String> {
 fn canonical_prefix(abs: &Path) -> PathBuf {
     abs.ancestors()
         .find_map(|a| {
-            let c = std::fs::canonicalize(a).ok()?;
+            let c = crate::paths::canonicalize(a).ok()?;
             Some(c.join(abs.strip_prefix(a).ok()?))
         })
         .unwrap_or_else(|| abs.to_path_buf())
@@ -516,8 +516,8 @@ fn same_repo(root: &Path, common_dir: &Path) -> bool {
         return true;
     }
     match (
-        std::fs::canonicalize(&other),
-        std::fs::canonicalize(common_dir),
+        crate::paths::canonicalize(&other),
+        crate::paths::canonicalize(common_dir),
     ) {
         (Ok(a), Ok(b)) => a == b,
         _ => false,
@@ -898,10 +898,25 @@ fn expand_dir(d: &str, cwd: &Path) -> Option<PathBuf> {
         PathBuf::from(home).join(d.trim_start_matches('~').trim_start_matches('/'))
     } else if d.starts_with('~') {
         return None;
+    } else if let Some(win) = msys_drive_path(d).filter(|_| cfg!(windows)) {
+        PathBuf::from(win)
     } else {
         cwd.join(d)
     };
     Some(normalize(&p))
+}
+
+/// Git Bash (MSYS) spells `C:\Users\me` as `/c/Users/me`; agents on Windows run their shell
+/// commands there. Returns the Windows form, or None when `d` isn't a drive path.
+fn msys_drive_path(d: &str) -> Option<String> {
+    let b = d.as_bytes();
+    if b.len() >= 2 && b[0] == b'/' && b[1].is_ascii_alphabetic() && (b.len() == 2 || b[2] == b'/')
+    {
+        let rest = d.get(3..).unwrap_or("").replace('/', "\\");
+        Some(format!("{}:\\{rest}", (b[1] as char).to_ascii_uppercase()))
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -1280,7 +1295,7 @@ mod tests {
     impl Fx {
         fn new() -> Fx {
             let tmp = tempfile::tempdir().unwrap();
-            let repo = std::fs::canonicalize(tmp.path()).unwrap().join("repo");
+            let repo = crate::paths::canonicalize(tmp.path()).unwrap().join("repo");
             std::fs::create_dir_all(repo.join(".git/refs/heads")).unwrap();
             std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
             std::fs::create_dir_all(repo.join("src/auth")).unwrap();
@@ -1990,7 +2005,7 @@ mod tests {
             "git push --force-with-lease=task/P02-T03:abc origin +task/P02-T03".into(),
             "git push --force".into(),
             "git -C ../.. push".into(),
-            format!("git -C {root} push"),
+            format!("git -C '{root}' push"),
             format!("cd {root} && git push"),
             format!("cd {root}; git push origin"),
             "git -c push.default=current push origin main".into(),
@@ -2135,12 +2150,12 @@ mod tests {
         let b = bobs.display().to_string();
 
         for cmd in [
-            format!("git -C {b} checkout main"),
+            format!("git -C '{b}' checkout main"),
             "git -C ../P02-T04 switch -c x".to_string(),
             "cd ../P02-T04 && git reset --hard origin/main".to_string(),
             format!("cd {b}/src && git rebase main"),
             format!("git --work-tree={b} checkout -- ."),
-            format!("git -C {b} merge main"),
+            format!("git -C '{b}' merge main"),
             format!("bash -c 'cd {b} && git checkout main'"),
         ] {
             let reason =
@@ -2149,13 +2164,13 @@ mod tests {
             assert!(reason.contains("breaker next"), "{reason}");
         }
         for cmd in [
-            format!("git -C {b} status"),
-            format!("git -C {b} log"),
+            format!("git -C '{b}' status"),
+            format!("git -C '{b}' log"),
             "cd ../P02-T04 && git reset --soft HEAD~1".to_string(),
             "git checkout main".to_string(),
             "git reset --hard".to_string(),
-            format!("git -C {} checkout main", idle.display()),
-            format!("git -C {} checkout main", fx.repo.display()),
+            format!("git -C '{}' checkout main", idle.display()),
+            format!("git -C '{}' checkout main", fx.repo.display()),
         ] {
             assert_eq!(fx.bash(ME, &mine, &cmd), "", "should allow: {cmd}");
         }
@@ -2478,5 +2493,21 @@ mod tests {
             std::time::Duration::from_millis(10)
         };
         assert!(p95 < bound, "p95 {p95:?} >= {bound:?}");
+    }
+
+    #[test]
+    fn msys_drive_paths_translate_to_windows_form() {
+        assert_eq!(
+            msys_drive_path("/c/Users/me").as_deref(),
+            Some(r"C:\Users\me")
+        );
+        assert_eq!(msys_drive_path("/d").as_deref(), Some(r"D:\"));
+        assert_eq!(msys_drive_path("/d/").as_deref(), Some(r"D:\"));
+        assert_eq!(msys_drive_path("/usr/bin"), None);
+        assert_eq!(msys_drive_path("c/x"), None);
+        assert_eq!(msys_drive_path("/"), None);
+        assert_eq!(msys_drive_path("/1/x"), None);
+        assert_eq!(msys_drive_path(""), None);
+        assert_eq!(msys_drive_path("/é/x"), None);
     }
 }
