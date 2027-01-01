@@ -751,6 +751,21 @@ impl Bin {
         if let Ok(t) = std::env::var("TMPDIR") {
             vars.insert("TMPDIR".into(), t);
         }
+        // Windows can't start networking (Winsock) or find its temp dir without these.
+        if cfg!(windows) {
+            for k in [
+                "SystemRoot",
+                "windir",
+                "SystemDrive",
+                "TEMP",
+                "TMP",
+                "ComSpec",
+            ] {
+                if let Some(v) = std::env::var_os(k) {
+                    vars.insert(k.into(), v.to_string_lossy().into_owned());
+                }
+            }
+        }
         Bin { home, vars }
     }
 
@@ -824,12 +839,15 @@ pub fn fixtures() -> PathBuf {
 
 /// A recorded Claude Code hook payload from tests/fixtures/hooks/, with `{{CWD}}`,
 /// `{{SESSION}}` and `{{TRANSCRIPT}}` substituted (JSON-escaped).
+/// `s` escaped for use inside a JSON string literal (Windows paths have backslashes).
+pub fn json_escape(s: &str) -> String {
+    let j = serde_json::to_string(s).unwrap();
+    j[1..j.len() - 1].to_string()
+}
+
 pub fn hook_fixture(name: &str, cwd: &Path, session: &str) -> String {
     let raw = read(&fixtures().join("hooks").join(name));
-    let esc = |s: &str| {
-        let j = serde_json::to_string(s).unwrap();
-        j[1..j.len() - 1].to_string()
-    };
+    let esc = |s: &str| json_escape(s);
     raw.replace("{{CWD}}", &esc(&cwd.display().to_string()))
         .replace("{{SESSION}}", &esc(session))
         .replace(

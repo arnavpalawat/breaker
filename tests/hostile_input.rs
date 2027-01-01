@@ -448,8 +448,12 @@ fn path_tricks_do_not_bypass_the_area_guard() {
         "src/victim/relative.rs",
     ] {
         let payload = hook_fixture("pre_tool_write_free.json", &r.dir, "sess-path").replace(
-            &format!("{}/src/free.rs", r.dir.display()),
-            &p.replace("{{CWD}}", &r.dir.display().to_string()),
+            &json_escape(&format!("{}/src/free.rs", r.dir.display())),
+            &json_escape(&p.replace("{{CWD}}", &r.dir.display().to_string())),
+        );
+        assert!(
+            !payload.contains("free.rs"),
+            "the path swap must happen: {payload}"
         );
         let (out, code) = hooks::run(HookEvent::PreToolUse, &payload, &hook_env(&r));
         assert_eq!(code, 0);
