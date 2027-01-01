@@ -611,7 +611,7 @@ impl Plan {
 }
 
 fn canonical_root(root: &Path) -> Result<PathBuf> {
-    let canon = fs::canonicalize(root)
+    let canon = crate::paths::canonicalize(root)
         .map_err(|e| Error::NotFound(format!("repository root {}: {e}", root.display())))?;
     if !canon.is_dir() {
         return Err(Error::NotFound(format!(
@@ -634,7 +634,7 @@ fn resolve(root: &Path, rel: &str) -> Result<PathBuf> {
         let next = cur.join(name);
         match fs::symlink_metadata(&next) {
             Ok(m) if m.file_type().is_symlink() => {
-                let real = fs::canonicalize(&next).map_err(|_| {
+                let real = crate::paths::canonicalize(&next).map_err(|_| {
                     Error::Other(format!(
                         "{} is a broken symlink; not touching it",
                         next.display()
@@ -753,7 +753,11 @@ mod tests {
         fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
             for entry in fs::read_dir(dir).unwrap() {
                 let p = entry.unwrap().path();
-                let rel = p.strip_prefix(root).unwrap().to_string_lossy().into_owned();
+                let rel = p
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
                 let m = fs::symlink_metadata(&p).unwrap();
                 if m.file_type().is_symlink() {
                     let t = fs::read_link(&p).unwrap();
