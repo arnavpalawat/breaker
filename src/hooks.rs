@@ -2006,8 +2006,8 @@ mod tests {
             "git push --force".into(),
             "git -C ../.. push".into(),
             format!("git -C '{root}' push"),
-            format!("cd {root} && git push"),
-            format!("cd {root}; git push origin"),
+            format!("cd '{root}' && git push"),
+            format!("cd '{root}'; git push origin"),
             "git -c push.default=current push origin main".into(),
             "git --no-pager -c x=y push origin main".into(),
             "echo hi; git push origin main".into(),
@@ -2153,10 +2153,10 @@ mod tests {
             format!("git -C '{b}' checkout main"),
             "git -C ../P02-T04 switch -c x".to_string(),
             "cd ../P02-T04 && git reset --hard origin/main".to_string(),
-            format!("cd {b}/src && git rebase main"),
-            format!("git --work-tree={b} checkout -- ."),
+            format!("cd '{b}/src' && git rebase main"),
+            format!("git --work-tree='{b}' checkout -- ."),
             format!("git -C '{b}' merge main"),
-            format!("bash -c 'cd {b} && git checkout main'"),
+            format!("bash -c \"cd '{b}' && git checkout main\""),
         ] {
             let reason =
                 denied(&fx.bash(ME, &mine, &cmd)).unwrap_or_else(|| panic!("should deny: {cmd}"));
