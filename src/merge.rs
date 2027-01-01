@@ -478,20 +478,15 @@ fn conflicted_files(wt: &Git) -> String {
 
 /// Runs the test command in `dir`; returns its exit code (-1 when killed by a signal) and
 /// its combined output.
+///
+/// The command always runs under `sh -c`, on every platform (on Windows, Git for Windows'
+/// `sh`), so one `test_command` in the shared `.breaker/config` means the same thing on
+/// every collaborator's machine.
 fn run_tests(dir: &Path, cmd: &str) -> Result<(i32, String)> {
-    #[cfg(windows)]
-    let mut c = {
-        let mut c = Command::new("cmd");
-        c.arg("/C").arg(cmd);
-        c
-    };
-    #[cfg(not(windows))]
-    let mut c = {
-        let mut c = Command::new("sh");
-        // Interleave stderr with stdout so the tail reads in order.
-        c.arg("-c").arg(format!("exec 2>&1\n{cmd}"));
-        c
-    };
+    let sh = find_sh(dir)?;
+    let mut c = Command::new(&sh);
+    // Interleave stderr with stdout so the tail reads in order.
+    c.arg("-c").arg(format!("exec 2>&1\n{cmd}"));
     let out = c
         .current_dir(dir)
         .stdin(Stdio::null())
@@ -502,6 +497,38 @@ fn run_tests(dir: &Path, cmd: &str) -> Result<(i32, String)> {
     let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
     text.push_str(&String::from_utf8_lossy(&out.stderr));
     Ok((out.status.code().unwrap_or(-1), text))
+}
+
+/// The POSIX shell to run `test_command` with: `sh` from PATH, or on Windows the `sh.exe`
+/// that ships with Git for Windows (found from `git --exec-path`).
+fn find_sh(dir: &Path) -> Result<PathBuf> {
+    let exe = if cfg!(windows) { "sh.exe" } else { "sh" };
+    if let Some(paths) = std::env::var_os("PATH") {
+        for d in std::env::split_paths(&paths) {
+            let p = d.join(exe);
+            if p.is_file() {
+                return Ok(p);
+            }
+        }
+    }
+    if cfg!(windows) {
+        if let Ok(exec) = Git::new(dir).run(&["--exec-path"]) {
+            // e.g. C:/Program Files/Git/mingw64/libexec/git-core → C:/Program Files/Git
+            let root = Path::new(exec.trim())
+                .ancestors()
+                .nth(3)
+                .map(Path::to_path_buf);
+            for rel in ["bin/sh.exe", "usr/bin/sh.exe"] {
+                if let Some(p) = root.as_ref().map(|r| r.join(rel)).filter(|p| p.is_file()) {
+                    return Ok(p);
+                }
+            }
+        }
+    }
+    Err(Error::Other(
+        "test_command needs a POSIX `sh`; on Windows install Git for Windows (it includes one)"
+            .into(),
+    ))
 }
 
 /// The last `n` non-empty lines of `output`, each made safe to post: neutralized, one line,
